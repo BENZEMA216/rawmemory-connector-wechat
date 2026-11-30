@@ -752,8 +752,12 @@ final class NativeWeChatOCRSensor {
         for (idx, b) in bubbles.enumerated() {
             let body = b.lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             if body.isEmpty || Self.noiseExact.contains(body) { continue }
+            if engine.shouldSkipAsDuplicate(sid: sid, text: body, incomingKind: "visible_message", windowSeconds: 3600.0) {
+                continue
+            }
+            engine.recordCapturedMessage(sid: sid, text: body, kind: "visible_message")
             let actor = b.side == "self" ? "self" : (b.senderLabel ?? (isGroup ? "peer" : normName))
-            let fp = EngineManager.sha256Prefix("wx_vis|\(sid)|\(dayStr)|\(b.side)|\(body)", length: 20)
+            let fp = EngineManager.sha256Prefix("wx_vis|\(sid)|\(dayStr)|\(b.side)|\(EngineManager.normalizeMessageForDedup(body))", length: 20)
             let tStart = nowMs + Int64(idx + 1)
             var content: [String: Any] = ["title": "\(normName) · \(actor)", "text": body]
             if let r = body.range(of: #"https?://[^\s<>\"'`()\[\]{}\u4e00-\u9fff]+"#, options: .regularExpression) {

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "rawmemory-connector-wechat",
   "name": "微信连接器 (社区插件)",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connector-wechat",

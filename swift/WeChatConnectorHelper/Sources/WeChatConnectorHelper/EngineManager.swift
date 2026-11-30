@@ -244,14 +244,76 @@ final class EngineManager: @unchecked Sendable {
     private let session: URLSession
     private let knownLock = NSLock()
     private var knownSessionsCache: [(sid: String, name: String)] = []
+    private let dedupLock = NSLock()
+    private var recentMessages: [(sid: String, norm: String, kind: String, ts: TimeInterval)] = []
 
     init(dataDir: URL, baseURL: URL) {
         self.dataDir = dataDir
         self.baseURL = baseURL
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 4.0
-        cfg.timeoutIntervalForResource = 8.0
+        cfg.timeoutIntervalForRequest = 10.0
+        cfg.timeoutIntervalForResource = 15.0
         self.session = URLSession(configuration: cfg)
+    }
+
+    static func normalizeMessageForDedup(_ raw: String) -> String {
+        var s = raw.precomposedStringWithCompatibilityMapping
+        s = s.replacingOccurrences(
+            of: #"^\[(?:\d+条|有人@我|草稿)\]\s*"#,
+            with: "",
+            options: .regularExpression
+        )
+        s = s.replacingOccurrences(of: #"[\u200B-\u200D\uFEFF]"#, with: "", options: .regularExpression)
+        s = s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// Cross-channel sliding-window deduplication (Notif ↔ Vision OCR & un-dismissed banner redraws).
+    func shouldSkipAsDuplicate(
+        sid: String,
+        text: String,
+        incomingKind: String,
+        windowSeconds: TimeInterval = 3600.0
+    ) -> Bool {
+        let norm = Self.normalizeMessageForDedup(text)
+        guard !sid.isEmpty && !norm.isEmpty else { return false }
+        let now = Date().timeIntervalSince1970
+        let cleanNorm = norm.trimmingCharacters(in: CharacterSet(charactersIn: ".…"))
+
+        return dedupLock.withLock {
+            recentMessages.removeAll { (now - $0.ts) > windowSeconds }
+            for item in recentMessages where item.sid == sid {
+                if item.norm == norm {
+                    return true
+                }
+                // If an earlier notification was truncated with '...' and a full OCR bubble arrives, allow the richer OCR bubble.
+                // Conversely, if full OCR already captured it, skip a truncated notification prefix.
+                let itemClean = item.norm.trimmingCharacters(in: CharacterSet(charactersIn: ".…"))
+                if min(cleanNorm.count, itemClean.count) >= 12 {
+                    if incomingKind == "notification_message" && itemClean.hasPrefix(cleanNorm) {
+                        return true
+                    }
+                    if incomingKind == "visible_message" && item.kind == "notification_message"
+                        && itemClean == cleanNorm
+                    {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+    }
+
+    func recordCapturedMessage(sid: String, text: String, kind: String) {
+        let norm = Self.normalizeMessageForDedup(text)
+        guard !sid.isEmpty && !norm.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
+        dedupLock.withLock {
+            recentMessages.append((sid: sid, norm: norm, kind: kind, ts: now))
+            if recentMessages.count > 2500 {
+                recentMessages.removeFirst(recentMessages.count - 2000)
+            }
+        }
     }
 
     func replaceKnownSessions(_ items: [(sid: String, name: String)]) {
@@ -272,25 +334,32 @@ final class EngineManager: @unchecked Sendable {
     }
 
     func refreshKnownSessions() async {
-        let url = baseURL.appendingPathComponent("api/channels/status")
-        do {
-            let (data, resp) = try await session.data(from: url)
-            guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let imSessions = obj["im_sessions"] as? [[String: Any]]
-            else { return }
-            let sorted = imSessions.sorted {
-                ($0["message_count"] as? Int ?? 0) > ($1["message_count"] as? Int ?? 0)
+        // Prefer fast 5ms endpoint on Core v0.4.1+; fall back to /api/channels/status on older servers
+        let candidates = [
+            baseURL.appendingPathComponent("api/channels/chat/sessions/known"),
+            baseURL.appendingPathComponent("api/channels/status"),
+        ]
+        for url in candidates {
+            do {
+                let (data, resp) = try await session.data(from: url)
+                guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let imSessions = (obj["sessions"] as? [[String: Any]]) ?? (obj["im_sessions"] as? [[String: Any]])
+                else { continue }
+                let sorted = imSessions.sorted {
+                    ($0["message_count"] as? Int ?? 0) > ($1["message_count"] as? Int ?? 0)
+                }
+                let mapped: [(sid: String, name: String)] = sorted.compactMap { s in
+                    guard let sid = s["session_id"] as? String, !sid.isEmpty,
+                          let name = s["session_name"] as? String, !name.isEmpty
+                    else { return nil }
+                    return (sid: sid, name: name)
+                }
+                replaceKnownSessions(mapped)
+                return
+            } catch {
+                continue
             }
-            let mapped: [(sid: String, name: String)] = sorted.compactMap { s in
-                guard let sid = s["session_id"] as? String, !sid.isEmpty,
-                      let name = s["session_name"] as? String, !name.isEmpty
-                else { return nil }
-                return (sid: sid, name: name)
-            }
-            replaceKnownSessions(mapped)
-        } catch {
-            // Core workbench may still be starting; retry on next 60s tick
         }
     }
 

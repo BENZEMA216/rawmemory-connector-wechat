@@ -161,10 +161,10 @@ final class NativeWeChatNotifSensor {
         let normName = ChatAmbientPolicy.normalizeTitle(rawTitle)
         guard policy.isTitleAllowedForNotif(normName) else { return }
 
-        // Deduplicate rapid AX layout redraws within 15s
+        // Deduplicate AX layout redraws & un-dismissed banners staying in Notification Center (10-minute window)
         let nowSec = Date().timeIntervalSince1970
-        recentFingerprints.removeAll { (nowSec - $0.1) > 15.0 }
-        let dedupKey = "\(normName)|\(subtitle)|\(cleanBody)"
+        recentFingerprints.removeAll { (nowSec - $0.1) > 600.0 }
+        let dedupKey = "\(normName)|\(subtitle)|\(EngineManager.normalizeMessageForDedup(cleanBody))"
         if recentFingerprints.contains(where: { $0.0 == dedupKey }) { return }
         recentFingerprints.append((dedupKey, nowSec))
 
@@ -192,10 +192,18 @@ final class NativeWeChatNotifSensor {
         let sid = resolved.sid
         let finalName = resolved.name
         engine.rememberKnownSession(sid: sid, name: finalName)
+
+        // Cross-channel dedup against recent Vision OCR captures & earlier banner emissions (60-minute window)
+        if engine.shouldSkipAsDuplicate(sid: sid, text: bodyText, incomingKind: "notification_message", windowSeconds: 3600.0) {
+            return
+        }
+        engine.recordCapturedMessage(sid: sid, text: bodyText, kind: "notification_message")
+
         let (tier, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: finalName)
         let tsMs = Int64(nowSec * 1000.0)
-        let minuteBucket = tsMs / 60_000
-        let fp = EngineManager.sha256Prefix("wx_notif|\(sid)|\(minuteBucket)|\(actor)|\(bodyText)", length: 20)
+        // 10-minute bucket ensures un-dismissed banners staying in Notification Center hash to the same source_id
+        let tenMinBucket = tsMs / 600_000
+        let fp = EngineManager.sha256Prefix("wx_notif|\(sid)|\(tenMinBucket)|\(actor)|\(EngineManager.normalizeMessageForDedup(bodyText))", length: 20)
         let df = DateFormatter()
         df.dateFormat = "yyyyMMdd"
         df.timeZone = TimeZone(secondsFromGMT: 0)
