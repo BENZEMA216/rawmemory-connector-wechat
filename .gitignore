@@ -1,0 +1,6 @@
+.DS_Store
+swift/WeChatConnectorHelper/.build/
+bin/
+dist/
+__pycache__/
+*.pyc

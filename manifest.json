@@ -1,0 +1,178 @@
+{
+  "schema_version": 1,
+  "id": "rawmemory-connector-wechat",
+  "name": "微信连接器 (社区插件)",
+  "version": "0.4.0",
+  "author": "BENZEMA216 (Community)",
+  "license": "MIT",
+  "homepage": "https://github.com/BENZEMA216/rawmemory-connector-wechat",
+  "repository": "https://github.com/BENZEMA216/rawmemory-connector-wechat",
+  "description": "社区维护的 macOS 微信 4.x 伴随连接器：支持聊天（私聊/群聊）、朋友圈动态流、公众号内置长文滚动拼合、收藏与可选视频号/小程序；全部通过 Apple 官方 Vision OCR 与无障碍横幅 API 纯内存运行，零破库、零截图落盘。",
+  "disclaimer": "本插件为独立社区仓库维护的非官方辅助连接器，与腾讯 / 微信无任何官方关联。仅使用 macOS 官方 ScreenCaptureKit / Vision / Accessibility 接口处理用户当前可见内容，请勿用于任何违规用途。",
+  "source_namespace": "wechat",
+  "icon": "chat",
+  "default_privacy": "local_only",
+  "ui_views": [
+    "im_threads",
+    "social_feed",
+    "article_reader",
+    "other_feeds"
+  ],
+  "surface_labels": {
+    "chat": "聊天",
+    "moments": "朋友圈",
+    "articles": "公众号",
+    "other": "其他"
+  },
+  "capabilities": [
+    "paste_import",
+    "archive_import",
+    "session_merge",
+    "live_daemon"
+  ],
+  "platforms": [
+    "darwin"
+  ],
+  "config_file": "inbox/chat/chat_allowlist.json",
+  "settings_schema": [
+    {
+      "key": "ambient_ocr_enabled",
+      "type": "boolean",
+      "group": "聊天与通知实时捕获",
+      "label": "屏幕实时识别（Apple Vision OCR）",
+      "description": "微信处于前台时每 3 秒纯内存识别可见气泡，零截图落盘",
+      "default": true
+    },
+    {
+      "key": "ocr_capture_all_local_only",
+      "type": "boolean",
+      "group": "聊天与通知实时捕获",
+      "label": "全会话自动收录（仅本机私密）",
+      "description": "打开任意聊天即自动存本机 local_only，无需逐个配白名单",
+      "default": true
+    },
+    {
+      "key": "ambient_notif_enabled",
+      "type": "boolean",
+      "group": "聊天与通知实时捕获",
+      "label": "系统通知流实时捕获",
+      "description": "0% 空闲 CPU 监听 macOS 通知横幅，新消息数秒入库",
+      "default": true
+    },
+    {
+      "key": "notif_capture_all_local_only",
+      "type": "boolean",
+      "group": "聊天与通知实时捕获",
+      "label": "全通知自动收录（仅本机私密）",
+      "description": "所有来信横幅自动存入本机 local_only",
+      "default": true
+    },
+    {
+      "key": "capture_moments_enabled",
+      "type": "boolean",
+      "group": "朋友圈 / 公众号 / 多模块采集",
+      "label": "朋友圈动态采集（Moments）",
+      "description": "打开独立「朋友圈」窗口浏览时按作者与时间切块去重，严格默认 local_only",
+      "default": true
+    },
+    {
+      "key": "capture_articles_enabled",
+      "type": "boolean",
+      "group": "朋友圈 / 公众号 / 多模块采集",
+      "label": "公众号文章 / 内置浏览器滚动拼合",
+      "description": "监听 WeChatAppEx 阅读窗口，向下滚动自动将多屏正文去重拼成完整长文",
+      "default": true
+    },
+    {
+      "key": "articles_default_shareable",
+      "type": "boolean",
+      "group": "朋友圈 / 公众号 / 多模块采集",
+      "label": "公众号文章默认放行给 Agent",
+      "description": "开启后，公开公众号文章自动纳入 Agent 知识记忆库",
+      "default": true
+    },
+    {
+      "key": "capture_favorites_enabled",
+      "type": "boolean",
+      "group": "朋友圈 / 公众号 / 多模块采集",
+      "label": "微信收藏 & 订阅号消息",
+      "description": "浏览「收藏 / 订阅号消息」时自动归档至独立分区（默认 local_only）",
+      "default": true
+    },
+    {
+      "key": "capture_channels_enabled",
+      "type": "boolean",
+      "group": "朋友圈 / 公众号 / 多模块采集",
+      "label": "视频号文案采集（可选）",
+      "description": "采集独立「视频号」窗口可见文案描述（默认关闭减少噪点）",
+      "default": false
+    },
+    {
+      "key": "capture_miniprogram_enabled",
+      "type": "boolean",
+      "group": "朋友圈 / 公众号 / 多模块采集",
+      "label": "微信小程序文本采集（可选）",
+      "description": "监听 WeApp 小程序窗口可见文字（默认关闭）",
+      "default": false
+    },
+    {
+      "key": "ambient_exclude_titles",
+      "type": "string_list",
+      "group": "过滤与本地目录",
+      "label": "排除黑名单（逗号分隔）",
+      "description": "全抓模式下完全跳过这些联系人或群聊标题",
+      "default": []
+    },
+    {
+      "key": "self_names",
+      "type": "string_list",
+      "group": "过滤与本地目录",
+      "label": "本人昵称 / 别名（归属为「我」）",
+      "description": "用于导入历史导出记录时识别自己发的消息",
+      "default": []
+    },
+    {
+      "key": "watch_dirs",
+      "type": "text",
+      "group": "过滤与本地目录",
+      "label": "本地导出文件监听目录（每行一个路径）",
+      "description": "例如 ~/Downloads/WeFlowExports",
+      "default": []
+    }
+  ],
+  "daemon": {
+    "command": [
+      "bin/wechat-connector-helper"
+    ],
+    "args": [
+      "--data-dir",
+      "{data_dir}",
+      "--endpoint",
+      "{workbench_url}"
+    ],
+    "permissions_hint": "如需实时采集，请在 macOS 系统设置 → 隐私与安全性中向此独立插件进程授予「录屏」或「辅助功能」权限（主应用无需授予）。",
+    "auto_start": false
+  },
+  "actions": [
+    {
+      "id": "sync_inbox",
+      "label": "扫描导入本地导出目录",
+      "description": "扫描配置的本地导出目录（WeFlow / CSV / TXT / JSONL / ZIP）并同步",
+      "command": [
+        "python3",
+        "scripts/sync_inbox.py",
+        "--endpoint",
+        "{workbench_url}"
+      ]
+    },
+    {
+      "id": "request_permissions",
+      "label": "检查 / 引导 macOS 系统权限",
+      "description": "触发独立插件进程的录屏与辅助功能权限提示",
+      "command": [
+        "bin/wechat-connector-helper",
+        "--request-permissions"
+      ]
+    }
+  ]
+}

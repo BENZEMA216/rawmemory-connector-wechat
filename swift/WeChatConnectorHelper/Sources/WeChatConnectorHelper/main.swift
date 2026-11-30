@@ -1,0 +1,122 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+/// Standalone headless macOS helper daemon for the community `rawmemory-connector-wechat` plugin.
+/// Runs completely outside Raw Memory.app and communicates strictly via localhost HTTP `/api/v2/events/batch`.
+@MainActor
+final class HelperDelegate: NSObject, NSApplicationDelegate {
+    private let engine: EngineManager
+    private let ocrSensor: NativeWeChatOCRSensor
+    private let notifSensor: NativeWeChatNotifSensor
+    private var appObserver: NSObjectProtocol?
+    private var refreshTimer: Timer?
+    private var isWeChatActive: Bool = false
+
+    init(dataDir: URL, baseURL: URL) {
+        self.engine = EngineManager(dataDir: dataDir, baseURL: baseURL)
+        self.ocrSensor = NativeWeChatOCRSensor(
+            engine: engine,
+            isPaused: { false },
+            onCaptureSummary: { label, count in
+                fputs("[wechat-connector] OCR +\(count) (\(label))\n", stderr)
+            }
+        )
+        self.notifSensor = NativeWeChatNotifSensor(
+            engine: engine,
+            isPaused: { false },
+            onCaptureSummary: { label, count in
+                fputs("[wechat-connector] NOTIF +\(count) (\(label))\n", stderr)
+            }
+        )
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        fputs("[wechat-connector] started (dataDir=\(engine.dataDir.path), endpoint=\(engine.baseURL.absoluteString))\n", stderr)
+        Task { await engine.refreshKnownSessions() }
+        notifSensor.start()
+
+        if let front = NSWorkspace.shared.frontmostApplication {
+            handleActivation(front)
+        }
+        appObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            MainActor.assumeIsolated {
+                self?.handleActivation(app)
+            }
+        }
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
+            guard let eng = self?.engine else { return }
+            Task { await eng.refreshKnownSessions() }
+        }
+    }
+
+    private func handleActivation(_ app: NSRunningApplication) {
+        let bundle = app.bundleIdentifier ?? ""
+        let name = app.localizedName ?? ""
+        let active = bundle == "com.tencent.xinWeChat"
+            || bundle == "com.tencent.flue.WeChatAppEx"
+            || bundle == "com.tencent.flue.WeApp"
+            || name == "WeChat"
+            || name == "微信"
+            || name == "Mini Program"
+        if active != isWeChatActive {
+            isWeChatActive = active
+            ocrSensor.setWeChatFrontmost(active)
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let obs = appObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        refreshTimer?.invalidate()
+        ocrSensor.stop()
+        notifSensor.stop()
+    }
+}
+
+func parseArg(_ flag: String, default fallback: String) -> String {
+    let args = CommandLine.arguments
+    if let idx = args.firstIndex(of: flag), idx + 1 < args.count {
+        return args[idx + 1]
+    }
+    return fallback
+}
+
+if CommandLine.arguments.contains("--request-permissions") {
+    let screenOk = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
+    let axOpts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+    let axOk = AXIsProcessTrustedWithOptions(axOpts)
+    print("{\"screen_capture_granted\":\(screenOk),\"accessibility_trusted\":\(axOk)}")
+    exit(0)
+}
+
+let defaultData = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent(".local/share/context-hub-v2").path
+let dataDirPath = parseArg(
+    "--data-dir",
+    default: ProcessInfo.processInfo.environment["RAW_MEMORY_DATA_DIR"] ?? defaultData
+)
+let endpointStr = parseArg(
+    "--endpoint",
+    default: ProcessInfo.processInfo.environment["RAW_MEMORY_WORKBENCH_URL"] ?? "http://127.0.0.1:8765"
+)
+let cleanEndpoint = endpointStr
+    .replacingOccurrences(of: "/api/v2/events/batch", with: "")
+    .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+let baseURL = URL(string: cleanEndpoint) ?? URL(string: "http://127.0.0.1:8765")!
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    let delegate = HelperDelegate(dataDir: URL(fileURLWithPath: dataDirPath), baseURL: baseURL)
+    app.delegate = delegate
+    app.run()
+}
