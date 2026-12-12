@@ -1,15 +1,15 @@
 import CryptoKit
 import Foundation
 
-struct ChatAmbientPolicy {
+struct ChatAmbientPolicy: Equatable {
     var allowSessions: Set<String> = []
     var ambientOcrEnabled: Bool = true
-    var ocrCaptureAllLocalOnly: Bool = true
+    var ocrCaptureAllLocalOnly: Bool = false
     var ambientNotifEnabled: Bool = true
-    var notifCaptureAllLocalOnly: Bool = true
+    var notifCaptureAllLocalOnly: Bool = false
     var captureMomentsEnabled: Bool = true
     var captureArticlesEnabled: Bool = true
-    var articlesDefaultShareable: Bool = true
+    var articlesDefaultShareable: Bool = false
     var captureFavoritesEnabled: Bool = true
     var captureChannelsEnabled: Bool = false
     var captureMiniProgramEnabled: Bool = false
@@ -92,73 +92,22 @@ struct ChatAmbientPolicy {
         return true
     }
 
-    static func levenshtein(_ a: String, _ b: String) -> Int {
-        if a == b { return 0 }
-        let ca = Array(a), cb = Array(b)
-        if ca.isEmpty { return cb.count }
-        if cb.isEmpty { return ca.count }
-        var prev = Array(0...cb.count)
-        for (i, chA) in ca.enumerated() {
-            var curr = [Int](repeating: 0, count: cb.count + 1)
-            curr[0] = i + 1
-            for (j, chB) in cb.enumerated() {
-                curr[j + 1] = min(prev[j + 1] + 1, curr[j] + 1, prev[j] + (chA == chB ? 0 : 1))
-            }
-            prev = curr
-        }
-        return prev[cb.count]
-    }
-
-    private static func asciiDigitRuns(_ s: String) -> [String] {
-        var runs: [String] = []
-        var cur = ""
-        for ch in s {
-            if ch.isASCII && ch.isNumber { cur.append(ch) }
-            else if !cur.isEmpty { runs.append(cur); cur = "" }
-        }
-        if !cur.isEmpty { runs.append(cur) }
-        return runs
-    }
-
-    static func titlesFuzzyMatch(_ a: String, _ b: String) -> Bool {
-        let ka = canonicalSessionKey(for: a), kb = canonicalSessionKey(for: b)
-        if ka.isEmpty || kb.isEmpty { return false }
-        if ka == kb { return true }
-        let minLen = min(ka.count, kb.count), maxLen = max(ka.count, kb.count)
-        if minLen < 5 || (maxLen - minLen) > 2 { return false }
-        if asciiDigitRuns(ka) != asciiDigitRuns(kb) { return false }
-        let maxDist = minLen >= 10 ? 2 : 1
-        let d = levenshtein(ka, kb)
-        return d <= maxDist && (1.0 - Double(d) / Double(maxLen)) >= 0.82
-    }
-
-    func resolveSession(for rawTitle: String, knownSessions: [(sid: String, name: String)]) -> (sid: String, name: String) {
+    /// A similar name can guide manual review, but may not inherit a different chat's data or grant.
+    func resolveSession(for rawTitle: String, knownSessions: [(sid: String, name: String)]) -> (sid: String, name: String)? {
         let norm = Self.normalizeTitle(rawTitle)
+        guard Self.isPlausibleChatTitle(norm), !isTitleExcluded(norm) else { return nil }
         let key = Self.canonicalSessionKey(for: norm)
         let defaultSID = Self.canonicalSessionID(for: norm)
-
-        if let target = sessionAliases[defaultSID] ?? sessionAliases[key] ?? sessionAliases[norm] {
-            let finalSID = sessionAliases[target] ?? target
-            let disp = sessionDisplayNames[finalSID] ?? knownSessions.first(where: { $0.sid == finalSID })?.name ?? norm
-            return (finalSID, disp)
-        }
-        for (aliasKey, target) in sessionAliases {
-            if !aliasKey.hasPrefix("wx_"), Self.titlesFuzzyMatch(norm, aliasKey) {
-                let finalSID = sessionAliases[target] ?? target
-                let disp = sessionDisplayNames[finalSID] ?? knownSessions.first(where: { $0.sid == finalSID })?.name ?? norm
-                return (finalSID, disp)
-            }
-        }
-        for item in knownSessions {
-            if item.sid == defaultSID {
-                return (item.sid, sessionDisplayNames[item.sid] ?? (item.name.isEmpty ? norm : item.name))
-            }
-            if !item.name.isEmpty && Self.titlesFuzzyMatch(norm, item.name) {
-                let finalSID = sessionAliases[item.sid] ?? item.sid
-                return (finalSID, sessionDisplayNames[finalSID] ?? item.name)
-            }
-        }
-        return (defaultSID, sessionDisplayNames[defaultSID] ?? norm)
+        let matching = knownSessions.filter { Self.canonicalSessionKey(for: $0.name) == key }
+        let identities = Set(matching.map { sessionAliases[$0.sid] ?? $0.sid })
+        guard identities.count <= 1 else { return nil }
+        let target = sessionAliases[defaultSID] ?? sessionAliases[key] ?? sessionAliases[norm]
+        // Only an explicit user link may connect an ambient header with an imported identity.
+        let sid = target.map { sessionAliases[$0] ?? $0 } ?? defaultSID
+        guard identities.isEmpty || identities.contains(sid) else { return nil }
+        let display = sessionDisplayNames[sid] ?? knownSessions.first(where: { $0.sid == sid })?.name ?? norm
+        guard !sid.isEmpty, !isTitleExcluded(display) else { return nil }
+        return (sid, display)
     }
 
     func resolvePrivacy(sessionID: String, sessionName: String) -> (tier: String, project: String?) {
@@ -169,7 +118,7 @@ struct ChatAmbientPolicy {
         let project = projectMap[sessionID] ?? projectMap[sessionName]
         guard allowed else { return ("local_only", project) }
         let tier = sessionTiers[sessionID] ?? sessionTiers[sessionName] ?? defaultAllowedTier
-        return (tier == "redacted" ? "redacted" : "shareable", project)
+        return (["shareable", "redacted"].contains(tier) ? tier : "local_only", project)
     }
 
     func isTitleExcluded(_ title: String) -> Bool {
@@ -179,20 +128,22 @@ struct ChatAmbientPolicy {
             || ambientExcludeTitles.contains(title.lowercased())
     }
 
-    func isTitleAllowedForOCR(_ title: String) -> Bool {
+    func isTitleAllowedForOCR(_ title: String, sid: String? = nil) -> Bool {
         guard Self.isPlausibleChatTitle(title) else { return false }
         if isTitleExcluded(title) { return false }
-        if ocrCaptureAllLocalOnly { return true }
+        guard ambientOcrEnabled else { return false }
+        if ocrCaptureAllLocalOnly || sid.map(allowSessions.contains) == true { return true }
         let key = Self.canonicalSessionKey(for: title)
         return ambientWatchTitles.contains(key)
             || ambientWatchTitles.contains(where: { Self.canonicalSessionKey(for: $0) == key })
             || allowSessions.contains(where: { Self.canonicalSessionKey(for: $0) == key })
     }
 
-    func isTitleAllowedForNotif(_ title: String) -> Bool {
+    func isTitleAllowedForNotif(_ title: String, sid: String? = nil) -> Bool {
         guard Self.isPlausibleChatTitle(title) else { return false }
         if isTitleExcluded(title) { return false }
-        if notifCaptureAllLocalOnly { return true }
+        guard ambientNotifEnabled else { return false }
+        if notifCaptureAllLocalOnly || sid.map(allowSessions.contains) == true { return true }
         let key = Self.canonicalSessionKey(for: title)
         return ambientWatchTitles.contains(key)
             || ambientWatchTitles.contains(where: { Self.canonicalSessionKey(for: $0) == key })
@@ -201,17 +152,56 @@ struct ChatAmbientPolicy {
 
     static func load(from dataDir: URL) -> ChatAmbientPolicy {
         let url = dataDir.appendingPathComponent("inbox/chat/chat_allowlist.json")
-        guard let data = try? Data(contentsOf: url),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return ChatAmbientPolicy() }
+        let obj: [String: Any]
+        do {
+            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attrs[.type] as? FileAttributeType == .typeRegular,
+                  (attrs[.size] as? NSNumber)?.intValue ?? Int.max <= 4 * 1024 * 1024,
+                  let decoded = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
+            else { throw CocoaError(.fileReadCorruptFile) }
+            for key in ["ambient_ocr_enabled", "ambient_notif_enabled", "ocr_capture_all_local_only",
+                        "notif_capture_all_local_only", "capture_moments_enabled", "capture_articles_enabled",
+                        "capture_favorites_enabled", "capture_channels_enabled", "capture_miniprogram_enabled",
+                        "articles_default_shareable"] where decoded[key] != nil {
+                guard let flag = decoded[key] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+            }
+            for key in ["allow_sessions", "ambient_watch_titles", "ambient_exclude_titles", "self_names", "watch_dirs"] where decoded[key] != nil {
+                guard decoded[key] is [String] else { throw CocoaError(.fileReadCorruptFile) }
+            }
+            for key in ["session_tiers", "session_aliases", "session_display_names", "project_map"] where decoded[key] != nil {
+                guard decoded[key] is [String: String] else { throw CocoaError(.fileReadCorruptFile) }
+            }
+            let tiers = ["shareable", "local_only", "redacted"]
+            if let value = decoded["default_allowed_tier"], !tiers.contains(value as? String ?? "") {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            if let custom = decoded["session_tiers"] as? [String: String], !custom.values.allSatisfy(tiers.contains) {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            obj = decoded
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return ChatAmbientPolicy()
+        } catch {
+            var disabled = ChatAmbientPolicy()
+            disabled.ambientOcrEnabled = false
+            disabled.ambientNotifEnabled = false
+            disabled.captureMomentsEnabled = false
+            disabled.captureArticlesEnabled = false
+            disabled.captureFavoritesEnabled = false
+            disabled.captureChannelsEnabled = false
+            disabled.captureMiniProgramEnabled = false
+            return disabled
+        }
         var p = ChatAmbientPolicy()
         p.ambientOcrEnabled = (obj["ambient_ocr_enabled"] as? Bool) ?? true
-        p.ocrCaptureAllLocalOnly = (obj["ocr_capture_all_local_only"] as? Bool) ?? true
+        p.ocrCaptureAllLocalOnly = (obj["ocr_capture_all_local_only"] as? Bool) ?? false
         p.ambientNotifEnabled = (obj["ambient_notif_enabled"] as? Bool) ?? true
-        p.notifCaptureAllLocalOnly = (obj["notif_capture_all_local_only"] as? Bool) ?? true
+        p.notifCaptureAllLocalOnly = (obj["notif_capture_all_local_only"] as? Bool) ?? false
         p.captureMomentsEnabled = (obj["capture_moments_enabled"] as? Bool) ?? true
         p.captureArticlesEnabled = (obj["capture_articles_enabled"] as? Bool) ?? true
-        p.articlesDefaultShareable = (obj["articles_default_shareable"] as? Bool) ?? true
+        p.articlesDefaultShareable = (obj["articles_default_shareable"] as? Bool) ?? false
         p.captureFavoritesEnabled = (obj["capture_favorites_enabled"] as? Bool) ?? true
         p.captureChannelsEnabled = (obj["capture_channels_enabled"] as? Bool) ?? false
         p.captureMiniProgramEnabled = (obj["capture_miniprogram_enabled"] as? Bool) ?? false
@@ -244,6 +234,7 @@ final class EngineManager: @unchecked Sendable {
     private let session: URLSession
     private let knownLock = NSLock()
     private var knownSessionsCache: [(sid: String, name: String)] = []
+    private let delivery = DeliveryGate()
     private let dedupLock = NSLock()
     private var recentMessages: [(sid: String, norm: String, kind: String, ts: TimeInterval)] = []
 
@@ -253,7 +244,11 @@ final class EngineManager: @unchecked Sendable {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 10.0
         cfg.timeoutIntervalForResource = 15.0
-        self.session = URLSession(configuration: cfg)
+        cfg.connectionProxyDictionary = [:]
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.urlCredentialStorage = nil
+        self.session = URLSession(configuration: cfg, delegate: LocalHub.NoRedirects(), delegateQueue: nil)
     }
 
     static func normalizeMessageForDedup(_ raw: String) -> String {
@@ -334,6 +329,7 @@ final class EngineManager: @unchecked Sendable {
     }
 
     func refreshKnownSessions() async {
+        guard LocalHub.endpoint(baseURL.absoluteString) != nil, !CaptureBoundary.paused(in: dataDir) else { return }
         // Prefer fast 5ms endpoint on Core v0.4.1+; fall back to /api/channels/status on older servers
         let candidates = [
             baseURL.appendingPathComponent("api/channels/chat/sessions/known"),
@@ -363,24 +359,54 @@ final class EngineManager: @unchecked Sendable {
         }
     }
 
-    @discardableResult
-    func ingestBatch(_ events: [[String: Any]]) async -> Int {
+    /// Serialize OCR and notification requests. An error must not poison either dedup cache.
+    func ingestBatch(_ events: [[String: Any]], while permitted: () -> Bool) async -> Int? {
+        await delivery.acquire()
+        let result = await deliver(events, while: permitted)
+        await delivery.release()
+        return result
+    }
+
+    private func deliver(_ candidates: [[String: Any]], while permitted: () -> Bool) async -> Int? {
+        guard LocalHub.endpoint(baseURL.absoluteString) != nil,
+              !CaptureBoundary.paused(in: dataDir), permitted() else { return nil }
+        let events = candidates.filter { event in
+            guard let message = MessageSignature(event) else { return true }
+            return !shouldSkipAsDuplicate(sid: message.key, text: message.text, incomingKind: message.kind)
+        }
         guard !events.isEmpty else { return 0 }
         let url = baseURL.appendingPathComponent("api/v2/events/batch")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        guard let body = try? JSONSerialization.data(withJSONObject: ["events": events]) else { return 0 }
+        guard let body = try? JSONSerialization.data(withJSONObject: ["events": events]) else { return nil }
         req.httpBody = body
         do {
             let (data, resp) = try await session.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else { return 0 }
-            return obj["created"] as? Int ?? 0
+            else { return nil }
+            guard let count = Self.acknowledged(obj, expected: events.count) else { return nil }
+            for event in events {
+                guard let message = MessageSignature(event) else { continue }
+                recordCapturedMessage(sid: message.key, text: message.text, kind: message.kind)
+            }
+            return count
         } catch {
-            return 0
+            return nil
         }
+    }
+
+    static func acknowledged(_ reply: [String: Any], expected: Int) -> Int? {
+        let fields = ["created", "updated", "existing", "deleted_skipped"]
+        var acknowledged = 0
+        for field in fields where reply[field] != nil {
+            guard let raw = reply[field] as? NSNumber, CFGetTypeID(raw) != CFBooleanGetTypeID(),
+                  let count = reply[field] as? Int, count >= 0, count <= expected - acknowledged else { return nil }
+            acknowledged += count
+        }
+        guard acknowledged == expected else { return nil }
+        return reply["created"] as? Int ?? 0
     }
 
     static func sha256Prefix(_ text: String, length: Int = 20) -> String {
@@ -391,5 +417,36 @@ final class EngineManager: @unchecked Sendable {
 
     static func defaultDeviceID() -> String {
         Host.current().localizedName ?? ProcessInfo.processInfo.hostName.split(separator: ".").first.map(String.init) ?? "mac-local"
+    }
+}
+private actor DeliveryGate {
+    private var busy = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    func acquire() async {
+        if !busy { busy = true; return }
+        await withCheckedContinuation { waiting.append($0) }
+    }
+    func release() {
+        if waiting.isEmpty { busy = false } else { waiting.removeFirst().resume() }
+    }
+}
+
+private struct MessageSignature {
+    let key: String
+    let text: String
+    let kind: String
+    init?(_ event: [String: Any]) {
+        guard let kind = event["kind"] as? String, ["visible_message", "notification_message"].contains(kind),
+              let context = event["context"] as? [String: Any],
+              let sid = context["session_id"] as? String,
+              let content = event["content"] as? [String: Any],
+              let text = content["text"] as? String else { return nil }
+        let actor = event["actor"] as? String ?? "peer"
+        let side = context["bubble_side"] as? String
+        let role = side == "self" ? "self" : (context["is_group"] as? Bool == true ? "sender:" + actor : "peer")
+        let occurrence = context["visible_occurrence"] as? Int ?? 0
+        self.key = "\(sid)|\(role)|\(occurrence)"
+        self.text = text
+        self.kind = kind
     }
 }

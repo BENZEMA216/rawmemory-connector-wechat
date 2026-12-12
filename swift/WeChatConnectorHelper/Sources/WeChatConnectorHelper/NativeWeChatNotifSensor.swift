@@ -11,7 +11,6 @@ final class NativeWeChatNotifSensor {
     private var observer: AXObserver?
     private var reattachTimer: Timer?
     private var ncPid: pid_t = 0
-    private var recentFingerprints: [(String, TimeInterval)] = []
 
     private static let uiNoise: Set<String> = ["现在", "now", "回复", "Reply", "关闭", "Close", "选项", "Options"]
     private static let maskedBodies: Set<String> = [
@@ -108,7 +107,7 @@ final class NativeWeChatNotifSensor {
     }
 
     private func scanCurrentWindows() {
-        guard ncPid > 0 else { return }
+        guard ncPid > 0, !isPaused(), ChatAmbientPolicy.load(from: engine.dataDir).ambientNotifEnabled else { return }
         let appElem = AXUIElementCreateApplication(ncPid)
         var winsRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &winsRef) == .success,
@@ -128,45 +127,53 @@ final class NativeWeChatNotifSensor {
 
         var rawLines: [String] = []
         collectStrings(elem, depth: 0, out: &rawLines)
+        guard let ev = bannerEvent(lines: rawLines, policy: policy) else { return }
+        Task { [engine, isPaused, onCaptureSummary] in
+            if let created = await engine.ingestBatch([ev], while: {
+                !isPaused() && policy == ChatAmbientPolicy.load(from: engine.dataDir)
+            }), created > 0 {
+                await MainActor.run { onCaptureSummary("notification", created) }
+            }
+        }
+    }
+
+    func bannerEvent(lines rawLines: [String], policy: ChatAmbientPolicy) -> [String: Any]? {
+        guard !isPaused(), policy.ambientNotifEnabled else { return nil }
         let cleaned = rawLines
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && !Self.uiNoise.contains($0) }
-        guard !cleaned.isEmpty else { return }
+        guard !cleaned.isEmpty else { return nil }
 
         func isAppLbl(_ s: String) -> Bool { s == "微信" || s.caseInsensitiveCompare("WeChat") == .orderedSame }
         func isCombined(_ s: String) -> Bool { s.hasPrefix("微信,") || s.hasPrefix("微信，") || s.lowercased().hasPrefix("wechat,") }
-        guard cleaned.contains(where: { isAppLbl($0) || isCombined($0) }) else { return }
+        guard let first = cleaned.first, isAppLbl(first) || isCombined(first) else { return nil }
 
         var parts = cleaned.filter { !isAppLbl($0) }
         if parts.count == 1 && isCombined(parts[0]) {
-            let sp = parts[0].split(separator: ",", maxSplits: 3, omittingEmptySubsequences: true)
+            let sp = parts[0].replacingOccurrences(of: "，", with: ",").split(separator: ",", maxSplits: 3, omittingEmptySubsequences: true)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !isAppLbl($0) }
             if !sp.isEmpty { parts = sp }
         } else {
             parts = parts.filter { !isCombined($0) }
         }
-        guard parts.count >= 2 else { return }
+        guard parts.count >= 2 else { return nil }
 
         let rawTitle = parts[0]
         let subtitle = parts.count >= 3 ? parts[1] : ""
         let rawBody = parts.count >= 3 ? parts[2...].joined(separator: "\n") : parts[1]
+        guard !rawBody.hasPrefix("[草稿]") else { return nil }
         let cleanBody = rawBody.replacingOccurrences(
-            of: #"^\[(?:\d+条|有人@我|草稿)\]\s*"#,
+            of: #"^\[(?:\d+条|有人@我)\]\s*"#,
             with: "",
             options: .regularExpression
         ).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanBody.isEmpty && !Self.maskedBodies.contains(cleanBody) else { return }
+        guard !cleanBody.isEmpty && !Self.maskedBodies.contains(cleanBody) else { return nil }
 
         let normName = ChatAmbientPolicy.normalizeTitle(rawTitle)
-        guard policy.isTitleAllowedForNotif(normName) else { return }
-
-        // Deduplicate AX layout redraws & un-dismissed banners staying in Notification Center (10-minute window)
+        guard let resolved = policy.resolveSession(for: normName, knownSessions: engine.snapshotKnownSessions()),
+              policy.isTitleAllowedForNotif(normName, sid: resolved.sid) else { return nil }
         let nowSec = Date().timeIntervalSince1970
-        recentFingerprints.removeAll { (nowSec - $0.1) > 600.0 }
-        let dedupKey = "\(normName)|\(subtitle)|\(EngineManager.normalizeMessageForDedup(cleanBody))"
-        if recentFingerprints.contains(where: { $0.0 == dedupKey }) { return }
-        recentFingerprints.append((dedupKey, nowSec))
 
         // Group sender split ("Alice: 明天十点同步")
         var isGroup = rawTitle.range(of: #"[（(]\d+[）)]$"#, options: .regularExpression) != nil
@@ -186,18 +193,11 @@ final class NativeWeChatNotifSensor {
                 bodyText = candBody
             }
         }
-        guard !bodyText.isEmpty && !Self.maskedBodies.contains(bodyText) else { return }
+        guard !bodyText.isEmpty && !Self.maskedBodies.contains(bodyText) else { return nil }
 
-        let resolved = policy.resolveSession(for: normName, knownSessions: engine.snapshotKnownSessions())
         let sid = resolved.sid
         let finalName = resolved.name
         engine.rememberKnownSession(sid: sid, name: finalName)
-
-        // Cross-channel dedup against recent Vision OCR captures & earlier banner emissions (60-minute window)
-        if engine.shouldSkipAsDuplicate(sid: sid, text: bodyText, incomingKind: "notification_message", windowSeconds: 3600.0) {
-            return
-        }
-        engine.recordCapturedMessage(sid: sid, text: bodyText, kind: "notification_message")
 
         let (tier, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: finalName)
         let tsMs = Int64(nowSec * 1000.0)
@@ -237,16 +237,12 @@ final class NativeWeChatNotifSensor {
             ],
             "privacy": [
                 "tier": tier,
+                "locked": tier != "shareable",
                 "pii_tags": tier == "local_only" ? ["unlisted_im_chat"] : [],
             ],
         ]
         if let p = proj { ev["project"] = p }
 
-        Task { [engine, onCaptureSummary] in
-            let created = await engine.ingestBatch([ev])
-            if created > 0 {
-                await MainActor.run { onCaptureSummary(finalName, created) }
-            }
-        }
+        return ev
     }
 }

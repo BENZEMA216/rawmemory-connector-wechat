@@ -12,29 +12,30 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
     private let notifSensor: NativeWeChatNotifSensor
     private var appObserver: NSObjectProtocol?
     private var refreshTimer: Timer?
+    private var interruptions: [NSObjectProtocol] = []
     private var isWeChatActive: Bool = false
 
     init(dataDir: URL, baseURL: URL) {
         self.engine = EngineManager(dataDir: dataDir, baseURL: baseURL)
         self.ocrSensor = NativeWeChatOCRSensor(
             engine: engine,
-            isPaused: { false },
-            onCaptureSummary: { label, count in
-                fputs("[wechat-connector] OCR +\(count) (\(label))\n", stderr)
+            isPaused: { CaptureBoundary.paused(in: dataDir) || !CaptureBoundary.sessionAvailable() },
+            onCaptureSummary: { _, count in
+                fputs("[wechat-connector] OCR +\(count)\n", stderr)
             }
         )
         self.notifSensor = NativeWeChatNotifSensor(
             engine: engine,
-            isPaused: { false },
-            onCaptureSummary: { label, count in
-                fputs("[wechat-connector] NOTIF +\(count) (\(label))\n", stderr)
+            isPaused: { CaptureBoundary.paused(in: dataDir) || !CaptureBoundary.sessionAvailable() },
+            onCaptureSummary: { _, count in
+                fputs("[wechat-connector] NOTIF +\(count)\n", stderr)
             }
         )
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        fputs("[wechat-connector] started (dataDir=\(engine.dataDir.path), endpoint=\(engine.baseURL.absoluteString))\n", stderr)
+        fputs("[wechat-connector] started\n", stderr)
         Task { await engine.refreshKnownSessions() }
         notifSensor.start()
 
@@ -51,6 +52,13 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
                 self?.handleActivation(app)
             }
         }
+        let center = NSWorkspace.shared.notificationCenter
+        for event in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification,
+                      NSWorkspace.sessionDidResignActiveNotification] {
+            interruptions.append(center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.ocrSensor.interrupt() }
+            })
+        }
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
             guard let eng = self?.engine else { return }
             Task { await eng.refreshKnownSessions() }
@@ -58,14 +66,7 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleActivation(_ app: NSRunningApplication) {
-        let bundle = app.bundleIdentifier ?? ""
-        let name = app.localizedName ?? ""
-        let active = bundle == "com.tencent.xinWeChat"
-            || bundle == "com.tencent.flue.WeChatAppEx"
-            || bundle == "com.tencent.flue.WeApp"
-            || name == "WeChat"
-            || name == "微信"
-            || name == "Mini Program"
+        let active = CaptureBoundary.bundleIDs.contains(app.bundleIdentifier ?? "")
         if active != isWeChatActive {
             isWeChatActive = active
             ocrSensor.setWeChatFrontmost(active)
@@ -76,6 +77,8 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         if let obs = appObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
+        for observer in interruptions { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        interruptions.removeAll()
         refreshTimer?.invalidate()
         ocrSensor.stop()
         notifSensor.stop()
@@ -108,15 +111,15 @@ let endpointStr = parseArg(
     "--endpoint",
     default: ProcessInfo.processInfo.environment["RAW_MEMORY_WORKBENCH_URL"] ?? "http://127.0.0.1:8765"
 )
-let cleanEndpoint = endpointStr
-    .replacingOccurrences(of: "/api/v2/events/batch", with: "")
-    .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-let baseURL = URL(string: cleanEndpoint) ?? URL(string: "http://127.0.0.1:8765")!
+guard let baseURL = LocalHub.endpoint(endpointStr) else {
+    fputs("[wechat-connector] a loopback Hub endpoint is required\n", stderr)
+    exit(64)
+}
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     let delegate = HelperDelegate(dataDir: URL(fileURLWithPath: dataDirPath), baseURL: baseURL)
     app.delegate = delegate
-    app.run()
+    withExtendedLifetime(delegate) { app.run() }
 }

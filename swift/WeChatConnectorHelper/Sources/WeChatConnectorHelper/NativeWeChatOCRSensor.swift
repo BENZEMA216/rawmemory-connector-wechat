@@ -1,3 +1,4 @@
+import CryptoKit
 import CoreGraphics
 import Foundation
 import ScreenCaptureKit
@@ -28,10 +29,6 @@ final class NativeWeChatOCRSensor {
 
     private func getFrameHash(for wid: UInt32) -> String? {
         stateLock.withLock { lastFrameHashes[wid] }
-    }
-
-    private func setFrameHash(_ hash: String, for wid: UInt32) {
-        stateLock.withLock { lastFrameHashes[wid] = hash }
     }
 
     private func filterNewArticleParagraphs(articleID: String, paragraphs: [String]) -> [String] {
@@ -88,47 +85,70 @@ final class NativeWeChatOCRSensor {
         self.onCaptureSummary = onCaptureSummary
     }
 
+    private var epoch: UInt64 = 0
+    private var continuity = SamplingContinuity()
+    private var lastWindow: UInt32?
+    private var lastPolicy: ChatAmbientPolicy?
+    private var lastSample: TimeInterval?
+
+    func interrupt() {
+        stateLock.withLock {
+            epoch &+= 1
+            lastWindow = nil
+            lastSample = nil
+            lastPolicy = nil
+            continuity.interrupt()
+            lastFrameHashes.removeAll()
+            seenArticleParagraphs.removeAll()
+            seenSurfaceFingerprints.removeAll()
+        }
+    }
+
     func setWeChatFrontmost(_ active: Bool) {
-        foregroundTimer?.invalidate()
-        foregroundTimer = nil
-        if active {
-            // Capture immediately upon switching into WeChat, then every 3s while active
-            triggerScan(force: false)
-            foregroundTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-                self?.triggerScan(force: false)
-            }
-        } else {
-            // Instant 0ms leave-window flush on Cmd-Tab away from WeChat!
-            triggerScan(force: false)
+        stop()
+        guard active else { return }
+        triggerScan(force: false)
+        foregroundTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            self?.triggerScan(force: false)
         }
     }
 
     func stop() {
         foregroundTimer?.invalidate()
         foregroundTimer = nil
+        interrupt()
     }
 
     func triggerScan(force: Bool) {
-        guard !inFlight else { return }
-        if !force && isPaused() { return }
-        guard CGPreflightScreenCaptureAccess() else { return }
-
+        guard !isPaused(), CGPreflightScreenCaptureAccess(),
+              let window = CaptureBoundary.frontWindow() else { interrupt(); return }
         let policy = ChatAmbientPolicy.load(from: engine.dataDir)
-        let anyExtendedSurface = policy.captureMomentsEnabled
-            || policy.captureArticlesEnabled
-            || policy.captureFavoritesEnabled
-            || policy.captureChannelsEnabled
-            || policy.captureMiniProgramEnabled
-        if !force && !policy.ambientOcrEnabled && !anyExtendedSurface { return }
-        if !force && !policy.ocrCaptureAllLocalOnly && policy.ambientWatchTitles.isEmpty && policy.allowSessions.isEmpty && !anyExtendedSurface {
-            return
-        }
+        guard policy.ambientOcrEnabled || policy.captureMomentsEnabled ||
+                policy.captureArticlesEnabled || policy.captureFavoritesEnabled ||
+                policy.captureChannelsEnabled || policy.captureMiniProgramEnabled else { interrupt(); return }
 
-        inFlight = true
+        let now = ProcessInfo.processInfo.systemUptime
+        if stateLock.withLock({
+            lastWindow != window || lastPolicy != policy || now - (lastSample ?? now) > 7.5
+        }) { interrupt() }
+        guard let generation: UInt64 = stateLock.withLock({
+            guard !inFlight else { return nil }
+            inFlight = true
+            lastWindow = window
+            lastPolicy = policy
+            lastSample = now
+            return epoch
+        }) else { return }
         Task { [weak self] in
-            defer { Task { @MainActor in self?.inFlight = false } }
-            await self?.runCapturePass(policy: policy, force: force)
+            guard let self else { return }
+            defer { self.stateLock.withLock { self.inFlight = false } }
+            await self.runCapturePass(policy: policy, force: force, window: window, generation: generation)
         }
+    }
+
+    private func permitted(_ policy: ChatAmbientPolicy, window: UInt32, generation: UInt64) -> Bool {
+        !isPaused() && CaptureBoundary.frontWindow() == window &&
+        ChatAmbientPolicy.load(from: engine.dataDir) == policy && stateLock.withLock { epoch == generation }
     }
 
     private static let ignoredWindowKeywords: [String] = [
@@ -146,7 +166,6 @@ final class NativeWeChatOCRSensor {
     ]
 
     private func classifyWindow(_ win: SCWindow) -> WeChatWindowSurface {
-        let appName = win.owningApplication?.applicationName ?? ""
         let bundle = win.owningApplication?.bundleIdentifier ?? ""
         let title = (win.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = title.lowercased()
@@ -156,204 +175,130 @@ final class NativeWeChatOCRSensor {
             return .article
         }
         // 2. WeChat Mini Programs
-        if bundle == "com.tencent.flue.WeApp" || appName == "Mini Program" {
+        if bundle == "com.tencent.flue.WeApp" {
             return .miniProgram
         }
         // 3. Main WeChat application (`com.tencent.xinWeChat`)
-        let isMainWX = bundle == "com.tencent.xinWeChat" || appName == "WeChat" || appName == "微信"
+        let isMainWX = bundle == "com.tencent.xinWeChat"
         guard isMainWX else { return .ignore }
 
         if Self.ignoredWindowKeywords.contains(where: { title.contains($0) || lower == $0 }) {
             return .ignore
         }
-        if title.contains("朋友圈") || lower == "moments" {
+        if title == "朋友圈" || lower == "moments" {
             return .moments
         }
-        if title.contains("视频号") || lower == "channels" {
+        if title == "视频号" || lower == "channels" {
             return .channelsVideo
         }
-        if title.contains("收藏") || lower == "favorites" || title.contains("订阅号消息") {
+        if title == "收藏" || lower == "favorites" || title == "订阅号消息" {
             return .favorites
         }
-        if title.contains("看一看") || title.contains("搜一搜") || title.contains("公众号") {
+        if title == "看一看" || title == "搜一搜" || title == "公众号" {
             return .article
         }
-        if title.contains("小程序") || lower == "mini program" {
+        if title == "小程序" || lower == "mini program" {
             return .miniProgram
         }
         return .chat
     }
 
-    private func runCapturePass(policy: ChatAmbientPolicy, force: Bool) async {
+    private func runCapturePass(policy: ChatAmbientPolicy, force: Bool, window: UInt32, generation: UInt64) async {
+        let stillPermitted = { [self] in permitted(policy, window: window, generation: generation) }
+        var accepted = false
+        defer { if !accepted { interrupt() } }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-            let candidates: [(SCWindow, WeChatWindowSurface)] = content.windows.compactMap { win in
-                guard win.windowLayer == 0 && win.frame.width >= 320 && win.frame.height >= 320 else { return nil }
-                let surface = classifyWindow(win)
-                guard surface != .ignore else { return nil }
-                return (win, surface)
-            }.sorted { ($0.0.frame.width * $0.0.frame.height) > ($1.0.frame.width * $1.0.frame.height) }
+            guard let win = content.windows.first(where: { $0.windowID == window }),
+                  win.windowLayer == 0, win.isOnScreen, win.frame.width >= 320, win.frame.height >= 320,
+                  stillPermitted() else { return }
+            let surface = classifyWindow(win)
+            switch surface {
+            case .chat: guard policy.ambientOcrEnabled || policy.captureFavoritesEnabled else { return }
+            case .moments: guard policy.captureMomentsEnabled else { return }
+            case .article: guard policy.captureArticlesEnabled else { return }
+            case .favorites: guard policy.captureFavoritesEnabled else { return }
+            case .channelsVideo: guard policy.captureChannelsEnabled else { return }
+            case .miniProgram: guard policy.captureMiniProgramEnabled else { return }
+            case .ignore: return
+            }
+            let filter = SCContentFilter(desktopIndependentWindow: win)
+            let cfg = SCStreamConfiguration()
+            cfg.width = max(1, Int(win.frame.width) * 2)
+            cfg.height = max(1, Int(win.frame.height) * 2)
+            cfg.showsCursor = false
+            cfg.ignoreShadowsSingleWindow = true
 
-            // Select up to 2 chat windows + active Moments / Article / Favorites / Channels / MiniProgram windows
-            var targets: [(SCWindow, WeChatWindowSurface)] = []
-            var chatCount = 0
-            for (win, surface) in candidates {
-                switch surface {
-                case .chat:
-                    if !force && !policy.ambientOcrEnabled && !policy.captureFavoritesEnabled && !policy.captureMomentsEnabled {
-                        continue
-                    }
-                    if chatCount == 0 {
-                        targets.append((win, .chat))
-                        chatCount += 1
-                    } else if chatCount < 2 {
-                        let wt = (win.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !wt.isEmpty && wt != "微信" && wt.caseInsensitiveCompare("WeChat") != .orderedSame
-                            && ChatAmbientPolicy.isPlausibleChatTitle(wt)
-                        {
-                            targets.append((win, .chat))
-                            chatCount += 1
-                        }
-                    }
-                case .moments:
-                    if force || policy.captureMomentsEnabled { targets.append((win, .moments)) }
-                case .article:
-                    if force || policy.captureArticlesEnabled { targets.append((win, .article)) }
-                case .favorites:
-                    if force || policy.captureFavoritesEnabled { targets.append((win, .favorites)) }
-                case .channelsVideo:
-                    if force || policy.captureChannelsEnabled { targets.append((win, .channelsVideo)) }
-                case .miniProgram:
-                    if force || policy.captureMiniProgramEnabled { targets.append((win, .miniProgram)) }
-                case .ignore:
-                    break
-                }
-                if targets.count >= 4 { break }
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            guard stillPermitted() else { return }
+            let winTitle = (win.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let genericTitle = winTitle.isEmpty || winTitle == "微信" || winTitle.lowercased() == "wechat"
+            let paneLeft = surface == .chat
+                ? detectPaneLeft(cgImage: image, hasSidebar: genericTitle || win.frame.width >= 680)
+                : 0.02
+            let floor = surface == .chat ? inputBoundary(cgImage: image, paneLeft: paneLeft) : 0.06
+            let frame = computeFrameHash(cgImage: image, paneLeft: paneLeft, heightRatio: 1 - floor)
+            if !force, !frame.isEmpty, getFrameHash(for: window) == frame {
+                stateLock.withLock { continuity.observeUnchanged(now: ProcessInfo.processInfo.systemUptime) }
+                accepted = true
+                return
             }
 
-            for (win, surface) in targets {
-                let filter = SCContentFilter(desktopIndependentWindow: win)
-                let cfg = SCStreamConfiguration()
-                cfg.width = max(1, Int(win.frame.width) * 2)
-                cfg.height = max(1, Int(win.frame.height) * 2)
-                cfg.showsCursor = false
-                cfg.ignoreShadowsSingleWindow = true
-
-                let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-
-                if surface == .chat {
-                    let hasSidebar = Int(win.frame.width) >= 680
-                    let paneLeft = detectPaneLeft(cgImage: image, hasSidebar: hasSidebar)
-
-                    // Fast header+chat frame-hash (<2ms) — skips ALL OCR if unchanged or user only typed in draft box
-                    let fhash = computeFrameHash(cgImage: image, paneLeft: paneLeft)
-                    if !force, let prev = getFrameHash(for: win.windowID), prev == fhash {
-                        continue
-                    }
-                    setFrameHash(fhash, for: win.windowID)
-
-                    // Check if the main WeChat window is currently showing "订阅号消息" or "收藏" in the right pane!
-                    let rawHeader = try detectRawHeaderLabel(cgImage: image, paneLeft: paneLeft)
-                    if let rh = rawHeader, (rh.contains("订阅号消息") || rh == "收藏" || rh.contains("收藏详情")) {
-                        if force || policy.captureFavoritesEnabled {
-                            let obs = try runVisionOCR(on: image, probeGreen: false)
-                            if let (label, events) = buildSurfaceSnapshotEvents(
-                                observations: obs,
-                                surface: .favorites,
-                                windowTitle: rh,
-                                paneLeft: paneLeft,
-                                policy: policy
-                            ), !events.isEmpty {
-                                let created = await engine.ingestBatch(events)
-                                if created > 0 {
-                                    await MainActor.run { self.onCaptureSummary(label, created) }
-                                }
-                            }
-                        }
-                        continue
-                    }
-
-                    guard force || policy.ambientOcrEnabled else { continue }
-                    if !force && !policy.ocrCaptureAllLocalOnly && policy.ambientWatchTitles.isEmpty && policy.allowSessions.isEmpty {
-                        continue
-                    }
-
-                    // Use native macOS window title for popped-out chat windows if clean
-                    let rawWinTitle = (win.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    var detectedTitle: String? = nil
-                    if !rawWinTitle.isEmpty && rawWinTitle != "微信" && rawWinTitle.caseInsensitiveCompare("WeChat") != .orderedSame
-                        && ChatAmbientPolicy.isPlausibleChatTitle(rawWinTitle)
-                    {
-                        detectedTitle = rawWinTitle
-                    }
-
-                    // Stage 1: Always verify a real left-aligned chat header title BEFORE running full chat OCR!
-                    if detectedTitle == nil {
-                        detectedTitle = try detectHeaderTitle(cgImage: image, paneLeft: paneLeft)
-                    }
-                    guard let validTitle = detectedTitle, ChatAmbientPolicy.isPlausibleChatTitle(validTitle) else {
-                        continue
-                    }
-                    if !force && !policy.isTitleAllowedForOCR(validTitle) {
-                        continue
-                    }
-
-                    // Stage 2: Full in-RAM Vision OCR + green-bubble pixel probing
-                    let obs = try runVisionOCR(on: image, probeGreen: true)
-                    guard let (sessionName, events) = buildEvents(
-                        observations: obs,
-                        paneLeft: paneLeft,
-                        overrideTitle: validTitle,
-                        policy: policy
-                    ), !events.isEmpty else {
-                        continue
-                    }
-                    let created = await engine.ingestBatch(events)
-                    if created > 0 {
-                        await MainActor.run {
-                            self.onCaptureSummary(sessionName, created)
-                        }
-                    }
-                } else {
-                    // Non-chat dedicated surfaces: Moments, Official Account / WeChatAppEx Articles, Favorites, Channels, MiniProgram
-                    let fhash = computeFrameHash(cgImage: image, paneLeft: 0.02, heightRatio: 0.94)
-                    if !force, let prev = getFrameHash(for: win.windowID), prev == fhash {
-                        continue
-                    }
-                    setFrameHash(fhash, for: win.windowID)
-
+            let built: (String, [[String: Any]])?
+            if surface == .chat {
+                let header = try detectRawHeaderLabel(cgImage: image, paneLeft: paneLeft)
+                if let header, genericTitle, ["订阅号消息", "收藏", "收藏详情"].contains(header) {
+                    guard policy.captureFavoritesEnabled else { return }
+                    stateLock.withLock { continuity.interrupt() }
                     let obs = try runVisionOCR(on: image, probeGreen: false)
-                    let winTitle = (win.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    let built: (String, [[String: Any]])?
-                    switch surface {
-                    case .moments:
-                        built = buildMomentEvents(observations: obs, policy: policy)
-                    case .article:
-                        built = buildArticleEvents(observations: obs, windowTitle: winTitle, policy: policy)
-                    case .favorites, .channelsVideo, .miniProgram:
-                        built = buildSurfaceSnapshotEvents(
-                            observations: obs,
-                            surface: surface,
-                            windowTitle: winTitle,
-                            paneLeft: 0.02,
-                            policy: policy
-                        )
-                    default:
-                        built = nil
-                    }
-                    if let (label, events) = built, !events.isEmpty {
-                        let created = await engine.ingestBatch(events)
-                        if created > 0 {
-                            await MainActor.run {
-                                self.onCaptureSummary(label, created)
-                            }
-                        }
-                    }
+                    built = buildSurfaceSnapshotEvents(observations: obs, surface: .favorites,
+                                                       windowTitle: header, paneLeft: paneLeft, policy: policy)
+                } else {
+                    built = try recognizeChat(image, paneLeft: paneLeft, inputFloor: floor, window: window,
+                                              windowTitle: genericTitle ? nil : winTitle, policy: policy)
                 }
+            } else {
+                stateLock.withLock { continuity.interrupt() }
+                let obs = try runVisionOCR(on: image, probeGreen: false)
+                switch surface {
+                case .moments: built = buildMomentEvents(observations: obs, policy: policy)
+                case .article: built = buildArticleEvents(observations: obs, windowTitle: winTitle, policy: policy)
+                case .favorites, .channelsVideo, .miniProgram:
+                    built = buildSurfaceSnapshotEvents(observations: obs, surface: surface, windowTitle: winTitle,
+                                                       paneLeft: paneLeft, policy: policy)
+                default: return
+                }
+            }
+            guard let (label, events) = built, !events.isEmpty, stillPermitted(),
+                  let created = await engine.ingestBatch(events, while: stillPermitted),
+                  stillPermitted() else { return }
+            accepted = stateLock.withLock {
+                guard epoch == generation else { return false }
+                lastFrameHashes[window] = frame
+                return true
+            }
+            if accepted && created > 0 {
+                await MainActor.run { self.onCaptureSummary(label, created) }
             }
         } catch {
-            // Silently recover on transient window-close / ScreenCaptureKit errors
+            // An unreadable window breaks continuity. Retry from a fresh frame on the next tick.
         }
+    }
+
+    func recognizeChat(_ image: CGImage, paneLeft: Double, inputFloor: Double, window: UInt32,
+                       windowTitle: String?, policy: ChatAmbientPolicy) throws -> (String, [[String: Any]])? {
+        guard policy.ambientOcrEnabled, !isPaused(),
+              let title = try detectHeaderTitle(cgImage: image, paneLeft: paneLeft),
+              windowTitle.map({ ChatAmbientPolicy.canonicalSessionKey(for: $0) ==
+                  ChatAmbientPolicy.canonicalSessionKey(for: title) }) ?? true,
+              let resolved = policy.resolveSession(for: title, knownSessions: engine.snapshotKnownSessions()),
+              policy.isTitleAllowedForOCR(title, sid: resolved.sid)
+        else { return nil }
+        // Vision uses bottom-left coordinates. Discard sidebar and draft input before recognizing chat text.
+        let area = CGRect(x: paneLeft, y: inputFloor, width: 1 - paneLeft, height: 0.875 - inputFloor)
+        let obs = try runVisionOCR(on: image, probeGreen: true, region: area)
+        return buildEvents(observations: obs, paneLeft: paneLeft, overrideTitle: title, policy: policy,
+                           window: window, inputFloor: inputFloor)
     }
 
     private func estimatePaneLeft(width: Int, hasSidebar: Bool) -> Double {
@@ -363,7 +308,7 @@ final class NativeWeChatOCRSensor {
     }
 
     /// Detect the vertical 1px/2px separator column between WeChat's chat-list sidebar and right chat pane in <1ms.
-    private func detectPaneLeft(cgImage: CGImage, hasSidebar: Bool) -> Double {
+    func detectPaneLeft(cgImage: CGImage, hasSidebar: Bool) -> Double {
         let fallback = estimatePaneLeft(width: cgImage.width, hasSidebar: hasSidebar)
         guard hasSidebar, cgImage.width >= 600, cgImage.height >= 400 else { return fallback }
         let sampleW = 320
@@ -416,34 +361,52 @@ final class NativeWeChatOCRSensor {
         return min(0.45, max(0.20, Double(bestX) / Double(sampleW) + 0.006))
     }
 
-    private func computeFrameHash(cgImage: CGImage, paneLeft: Double, heightRatio: Double = 0.80) -> String {
-        let w = cgImage.width
-        let h = cgImage.height
-        let cropRect = CGRect(
-            x: Int(Double(w) * paneLeft),
-            y: 0,
-            width: max(1, Int(Double(w) * (0.98 - paneLeft))),
-            height: max(1, Int(Double(h) * heightRatio))
-        )
-        let target = cgImage.cropping(to: cropRect) ?? cgImage
-        let grid = 32
-        var gray = [UInt8](repeating: 0, count: grid * grid)
-        let cs = CGColorSpaceCreateDeviceGray()
-        guard let ctx = CGContext(
-            data: &gray, width: grid, height: grid, bitsPerComponent: 8,
-            bytesPerRow: grid, space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else { return "" }
-        ctx.interpolationQuality = .low
-        ctx.draw(target, in: CGRect(x: 0, y: 0, width: grid, height: grid))
-        var hash: UInt64 = 14695981039346656037
-        for b in gray {
-            hash ^= UInt64(b >> 3)
-            hash = hash &* 1099511628211
+    /// A resized composer can be much taller than the default. Look for a full-width rule above it.
+    func inputBoundary(cgImage: CGImage, paneLeft: Double) -> Double {
+        let width = 160, height = min(1200, cgImage.height)
+        let fallback = 0.20
+        guard height >= 100, let ctx = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ), let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return fallback }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let start = Int((paneLeft + 0.03) * Double(width))
+        let end = width - 4
+        guard start < end else { return fallback }
+        for row in (height * 35 / 100)...(height * 81 / 100) {
+            var changes = 0
+            for col in start..<end {
+                let position = row * width + col
+                let above = Int(pixels[position - width * 2])
+                let below = Int(pixels[position + width * 2])
+                let here = Int(pixels[position])
+                if abs(here - above) >= 6 || abs(here - below) >= 6 { changes += 1 }
+            }
+            if changes * 10 >= (end - start) * 9 {
+                return max(fallback, 1.0 - Double(row) / Double(height) + 0.005)
+            }
         }
-        return String(format: "%016llx", hash)
+        return fallback
     }
 
-    private struct ObsItem {
+    /// Preserve small glyph changes. Never use a failed render as the unchanged-frame sentinel.
+    func computeFrameHash(cgImage: CGImage, paneLeft: Double, heightRatio: Double = 0.80) -> String {
+        let x = Int(Double(cgImage.width) * paneLeft)
+        let w = cgImage.width - x, h = Int(Double(cgImage.height) * heightRatio)
+        guard w > 0, h > 0, w <= 16384, h <= 16384,
+              let target = cgImage.cropping(to: CGRect(x: x, y: 0, width: w, height: h)),
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue),
+              let bytes = ctx.data else { return "" }
+        ctx.draw(target, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let digest = withExtendedLifetime(ctx) {
+            SHA256.hash(data: UnsafeRawBufferPointer(start: bytes, count: w * h))
+        }
+        return "\(x):\(w):\(h):" + digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    struct ObsItem {
         var text: String
         var x: Double
         var y: Double
@@ -502,8 +465,24 @@ final class NativeWeChatOCRSensor {
         }
     }
 
-    private func runVisionOCR(on cgImage: CGImage, probeGreen: Bool) throws -> [ObsItem] {
-        let rgba = probeGreen ? RGBABuffer(cgImage: cgImage) : nil
+    private func runVisionOCR(on cgImage: CGImage, probeGreen: Bool, region: CGRect? = nil) throws -> [ObsItem] {
+        // Crop explicitly so recognition and pixel probes share a well-defined transform across Vision revisions.
+        let source: CGImage
+        let area: CGRect
+        if let region {
+            let w = CGFloat(cgImage.width), h = CGFloat(cgImage.height)
+            let rect = CGRect(x: ceil(region.minX * w), y: ceil((1 - region.maxY) * h),
+                              width: floor(region.maxX * w) - ceil(region.minX * w),
+                              height: floor((1 - region.minY) * h) - ceil((1 - region.maxY) * h))
+            guard !rect.isEmpty, rect.minX >= 0, rect.minY >= 0, rect.maxX <= w, rect.maxY <= h,
+                  let crop = cgImage.cropping(to: rect) else { return [] }
+            source = crop
+            area = CGRect(x: rect.minX / w, y: 1 - rect.maxY / h, width: rect.width / w, height: rect.height / h)
+        } else {
+            source = cgImage
+            area = CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        let rgba = probeGreen ? RGBABuffer(cgImage: source) : nil
         var out: [ObsItem] = []
         var errOut: Error?
         let req = VNRecognizeTextRequest { r, e in
@@ -513,7 +492,9 @@ final class NativeWeChatOCRSensor {
                 guard let top = o.topCandidates(1).first else { continue }
                 let txt = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
                 if txt.isEmpty { continue }
-                let box = o.boundingBox
+                let local = o.boundingBox
+                let box = CGRect(x: area.minX + local.minX * area.width, y: area.minY + local.minY * area.height,
+                                 width: local.width * area.width, height: local.height * area.height)
                 out.append(ObsItem(
                     text: txt,
                     x: Double(box.origin.x),
@@ -521,14 +502,14 @@ final class NativeWeChatOCRSensor {
                     w: Double(box.size.width),
                     h: Double(box.size.height),
                     confidence: top.confidence,
-                    isGreen: rgba?.isGreenBubble(bbox: box) ?? false
+                    isGreen: rgba?.isGreenBubble(bbox: local) ?? false
                 ))
             }
         }
         req.recognitionLevel = .accurate
         req.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
         req.usesLanguageCorrection = true
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        let handler = VNImageRequestHandler(cgImage: source, options: [:])
         try handler.perform([req])
         if let e = errOut { throw e }
         return out
@@ -606,22 +587,24 @@ final class NativeWeChatOCRSensor {
         return nil
     }
 
-    private func buildEvents(
+    func buildEvents(
         observations: [ObsItem],
         paneLeft: Double,
         overrideTitle: String?,
-        policy: ChatAmbientPolicy
+        policy: ChatAmbientPolicy,
+        window: UInt32,
+        inputFloor: Double = 0.20
     ) -> (String, [[String: Any]])? {
         let paneWidth = max(0.2, 1.0 - paneLeft)
         var headerObs: [ObsItem] = []
         var chatObs: [ObsItem] = []
         for raw in observations {
             if raw.confidence < 0.20 { continue }
-            if raw.x < paneLeft || (raw.x + raw.w * 0.5) < paneLeft { continue }
-            if (raw.y + raw.h * 0.5) <= 0.19 { continue }
+            if raw.x < paneLeft || raw.x + raw.w > 1 { continue }
+            if raw.y < inputFloor { continue }
             if raw.y >= 0.875 {
                 headerObs.append(raw)
-            } else {
+            } else if raw.y + raw.h <= 0.875 {
                 chatObs.append(raw)
             }
         }
@@ -639,7 +622,8 @@ final class NativeWeChatOCRSensor {
         guard !rawTitle.isEmpty, ChatAmbientPolicy.isPlausibleChatTitle(rawTitle) else {
             return nil
         }
-        let resolved = policy.resolveSession(for: rawTitle, knownSessions: engine.snapshotKnownSessions())
+        guard !isPaused(), let resolved = policy.resolveSession(for: rawTitle, knownSessions: engine.snapshotKnownSessions()),
+              policy.isTitleAllowedForOCR(rawTitle, sid: resolved.sid) else { return nil }
         let normName = resolved.name
         let sid = resolved.sid
         engine.rememberKnownSession(sid: sid, name: normName)
@@ -682,6 +666,7 @@ final class NativeWeChatOCRSensor {
 
         for ln in lines {
             let txt = ln.text
+            if txt.hasPrefix("[草稿]") { continue }
             if Self.chromeExact.contains(txt) || Self.noiseExact.contains(txt) { continue }
             let relLeft = (ln.x - paneLeft) / paneWidth
             let relRight = (ln.x + ln.w - paneLeft) / paneWidth
@@ -745,19 +730,23 @@ final class NativeWeChatOCRSensor {
         df.dateFormat = "yyyyMMdd"
         df.timeZone = TimeZone(secondsFromGMT: 0)
         let dayStr = df.string(from: Date())
-        let epHash = EngineManager.sha256Prefix("wechat:\(sid):\(dayStr)", length: 14)
+        let sample = stateLock.withLock {
+            continuity.token(window: window, sid: sid, now: ProcessInfo.processInfo.systemUptime)
+        }
+        let epHash = EngineManager.sha256Prefix("wechat:\(sid):\(dayStr):\(sample)", length: 14)
+        var occurrences: [String: Int] = [:]
         let devID = EngineManager.defaultDeviceID()
 
         var events: [[String: Any]] = []
         for (idx, b) in bubbles.enumerated() {
             let body = b.lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             if body.isEmpty || Self.noiseExact.contains(body) { continue }
-            if engine.shouldSkipAsDuplicate(sid: sid, text: body, incomingKind: "visible_message", windowSeconds: 3600.0) {
-                continue
-            }
-            engine.recordCapturedMessage(sid: sid, text: body, kind: "visible_message")
             let actor = b.side == "self" ? "self" : (b.senderLabel ?? (isGroup ? "peer" : normName))
-            let fp = EngineManager.sha256Prefix("wx_vis|\(sid)|\(dayStr)|\(b.side)|\(EngineManager.normalizeMessageForDedup(body))", length: 20)
+            let sender = isGroup && b.side != "self" ? "|\(actor)" : ""
+            let key = "wx_vis|\(sid)|\(dayStr)|\(b.side)|\(EngineManager.normalizeMessageForDedup(body))\(sender)"
+            let occurrence = occurrences[key, default: 0]
+            occurrences[key] = occurrence + 1
+            let fp = EngineManager.sha256Prefix(occurrence == 0 ? key : "\(key)|#\(occurrence)", length: 20)
             let tStart = nowMs + Int64(idx + 1)
             var content: [String: Any] = ["title": "\(normName) · \(actor)", "text": body]
             if let r = body.range(of: #"https?://[^\s<>\"'`()\[\]{}\u4e00-\u9fff]+"#, options: .regularExpression) {
@@ -778,6 +767,7 @@ final class NativeWeChatOCRSensor {
                     "session_name": normName,
                     "is_group": isGroup,
                     "bubble_side": b.side,
+                    "visible_occurrence": occurrence,
                     "green_bubble_detected": b.isGreen,
                     "evidence_type": "visible_screen",
                     "capture_mode": "apple_vision_ocr_native_app",
@@ -789,6 +779,7 @@ final class NativeWeChatOCRSensor {
                 ],
                 "privacy": [
                     "tier": tier,
+                    "locked": tier != "shareable",
                     "pii_tags": tier == "local_only" ? ["unlisted_im_chat"] : [],
                 ],
             ]
@@ -933,6 +924,7 @@ final class NativeWeChatOCRSensor {
                 ],
                 "privacy": [
                     "tier": tier,
+                    "locked": tier != "shareable",
                     "pii_tags": tier == "local_only" ? ["wechat_moments"] : [],
                 ],
             ]
@@ -1048,6 +1040,7 @@ final class NativeWeChatOCRSensor {
             ],
             "privacy": [
                 "tier": tier,
+                "locked": tier != "shareable",
                 "pii_tags": tier == "local_only" ? ["wechat_article"] : [],
             ],
         ]
@@ -1138,6 +1131,7 @@ final class NativeWeChatOCRSensor {
             ],
             "privacy": [
                 "tier": tier,
+                "locked": tier != "shareable",
                 "pii_tags": tier == "local_only" ? ["wechat_\(surfaceKey)"] : [],
             ],
         ]

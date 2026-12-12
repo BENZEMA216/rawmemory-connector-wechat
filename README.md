@@ -15,6 +15,12 @@
 - **收藏 / 订阅号消息** + 可选 **视频号文案 / 微信小程序**
 - **离线导出导入**：支持粘贴合并转发、WeFlow / Arkme / JSONL / CSV / TXT / ZIP
 
+## 0.4.2 候选版的采样范围
+
+首次启用实时聊天前，先填写「指定收录的会话标题」。新配置默认关闭全会话、全通知和文章自动共享。既有配置中的明确选择会保留。只想收录指定聊天时，还应分别关闭朋友圈、内置浏览器、收藏、通知等独立开关。启用全收录后，未获单独授权的会话仍只存本机。排除列表优先。
+
+助手每 3 秒尝试采样一次当前聚焦的单个前台窗口。暂停、离开、切换窗口、无法读取标题、锁屏和长间断会切断连续片段。发现同名歧义时跳过，关联导入历史须显式合并。聊天标题本身无法证明联系人身份。助手不保证收录两次采样之间就消失的文字，也无法区分同一天分屏出现的完全相同、同一侧、没有其他识别信息的气泡。若输入区主题或布局无法辨认，可能发生漏收或误收，应先用虚构文字校准。
+
 ## 插件安装方法（推荐 3 选 1）
 
 打开 **Raw Memory** 客户端 → 左侧栏点 **`连接器`** → 切到 **`安装插件（使用方法）`**：
@@ -25,11 +31,9 @@
    https://raw.githubusercontent.com/BENZEMA216/rawmemory-connectors-registry/main/registry.json
    ```
 2. **方式 B：粘贴 Release `.rmplugin` 直链安装**
-   ```text
-   https://github.com/BENZEMA216/rawmemory-connector-wechat/releases/download/v0.4.0/rawmemory-connector-wechat-v0.4.0.rmplugin
-   ```
+   在已发布版本的 Assets 中复制对应 .rmplugin 直链，核对社区目录 SHA-256。
 3. **方式 C：下载 `.rmplugin` 本地拖拽上传**
-   从本仓库 [Releases](https://github.com/BENZEMA216/rawmemory-connector-wechat/releases) 下载 `rawmemory-connector-wechat-v0.4.0.rmplugin` 拖入上传区。
+   从本仓库 [Releases](https://github.com/BENZEMA216/rawmemory-connector-wechat/releases) 下载已发布的 .rmplugin 拖入上传区。
 
 安装完成后，左侧栏「社区连接器」自动出现入口；点右上角 **`设置` → `启动进程`** 并按提示在 macOS 系统设置里仅向独立插件二进制（`~/.local/share/context-hub-v2/plugins/rawmemory-connector-wechat/bin/wechat-connector-helper`）授予「录屏」或「辅助功能」权限。
 
@@ -44,5 +48,11 @@ CODESIGN_IDENTITY="-" ./scripts/build_plugin.sh
 ```
 
 构建完成后将在 `dist/` 产出：
-- `rawmemory-connector-wechat-v0.4.0.rmplugin`（可直接上传至 GitHub Release）
+- `rawmemory-connector-wechat-v0.4.2.rmplugin`（本地构建产物，发布前需校验）
 - `registry-entry.json`（含 SHA-256，可直接提交 PR 到社区目录仓库的 `registry.json`）
+
+## 验证
+
+在 macOS 14+、Xcode 和已准备好的 Raw Memory 开发环境中，使用该环境的 Python 运行 `swift/WeChatConnectorHelper/Tests/verify.py`。验证器编译排除主程序的独立 Swift 探针，给 Apple Vision 输入内存合成图，数据只发送到随机端口的本机测试服务。验证器注入 503、重定向和不完整回执，检查重试、重复画面、滚动、同文消息、历史重导、Agent 可见性和移动镜像撤销。测试服务以临时目录启动 Workbench，无需屏幕、辅助功能或真实账号。
+
+实机验收另行记录 macOS 与客户端版本、起止时间、采样间隔和每个采样时刻可见的测试标记。仅在用户指定的唯一标题纯测试会话进行。关闭通知和其他采集面，逐次验证前台、换会话、最小化、锁屏、恢复、滚动与重播。统计预期、实际、重复、漏收，以及侧栏、草稿和其他会话的意外命中数。确认恢复后的新消息属于新片段。重复导入同一份选定的脱敏历史，核对第二次新增为零。校准报告只保留计数，不留截图和姓名。

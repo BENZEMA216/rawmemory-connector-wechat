@@ -35,21 +35,18 @@ manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
 pkg_name = f"{manifest['id']}-v{manifest['version']}.rmplugin"
 pkg_path = dist / pkg_name
 
-skip_dirs = {".git", ".build", "__pycache__", "dist", ".DS_Store"}
+# Include only runtime files. A worktree can also contain private calibration fixtures.
+runtime_files = ["manifest.json", "README.md", "bin/wechat-connector-helper", "scripts/sync_inbox.py"]
 with zipfile.ZipFile(pkg_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-    for item in sorted(root.rglob("*")):
-        rel = item.relative_to(root)
-        if any(p in skip_dirs for p in rel.parts) or item.name == ".DS_Store":
-            continue
-        if rel.parts and rel.parts[0] == "swift":
-            continue  # Source stays in repo; prebuilt binary is under bin/
-        if item.is_file():
-            zi = zipfile.ZipInfo(str(rel))
-            mode = item.stat().st_mode
-            if (rel.parts and rel.parts[0] == "bin") or item.suffix == ".sh":
-                mode |= 0o111
-            zi.external_attr = (mode & 0xFFFF) << 16
-            zf.writestr(zi, item.read_bytes())
+    for rel in runtime_files:
+        item = root / rel
+        if item.is_symlink() or not item.is_file() or item.resolve() != item:
+            raise SystemExit(f"Not a regular package member: {rel}")
+        zi = zipfile.ZipInfo(rel)
+        zi.create_system = 3
+        zi.external_attr = (0o100755 if rel.startswith(("bin/", "scripts/")) else 0o100644) << 16
+        zi.compress_type = zipfile.ZIP_DEFLATED
+        zf.writestr(zi, item.read_bytes())
 
 raw = pkg_path.read_bytes()
 sha = hashlib.sha256(raw).hexdigest()
@@ -63,6 +60,8 @@ entry = {
     "source_namespace": manifest["source_namespace"],
     "icon": manifest["icon"],
     "default_privacy": manifest["default_privacy"],
+    "schema_version": manifest["schema_version"],
+    "consumption_mode": manifest["consumption_mode"],
     "ui_views": manifest["ui_views"],
     "platforms": manifest["platforms"],
     "repository": manifest["repository"],

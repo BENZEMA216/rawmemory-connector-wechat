@@ -1,0 +1,193 @@
+import AppKit
+import Foundation
+
+// This executable deliberately excludes main.swift. It never registers AX or captures a real screen.
+@main
+struct ControlledCapture {
+    static var checks = 0
+    static func check(_ condition: Bool, _ reason: String = #function, line: Int = #line) {
+        guard condition else {
+            fputs("FAIL \(line) \(reason)\n", stderr)
+            exit(1)
+        }
+        checks += 1
+    }
+
+    static func frame(title: String = "ORCHARD ROOM", draft: String = "DRAFT HIDDEN",
+                      messages: [String] = ["APPLE ALPHA", "BLUE BERRY", "PLUM PEAR"],
+                      divider: Int = 180) -> CGImage {
+        let ctx = CGContext(data: nil, width: 1600, height: 1000, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 1600, height: 1000))
+        ctx.setFillColor(gray: 0.88, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 480, height: 1000))
+        ctx.setFillColor(gray: 0.6, alpha: 1)
+        ctx.fill(CGRect(x: 480, y: divider, width: 1120, height: 3))
+        ctx.setFillColor(red: 0.5, green: 0.93, blue: 0.44, alpha: 1)
+        ctx.fill(CGRect(x: 1170, y: 520, width: 365, height: 84))
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        func label(_ str: String, _ x: Int, _ y: Int) {
+            (str as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: [
+                .font: NSFont.systemFont(ofSize: 40, weight: .medium), .foregroundColor: NSColor.black,
+            ])
+        }
+        label("SIDEBAR OTHER", 40, 568)
+        label(title, 535, 914)
+        label(messages[0], 595, 721)
+        label(messages[1], 1200, 540)
+        label(messages[2], 595, 367)
+        label(draft, 585, divider - 82)
+        return ctx.makeImage()!
+    }
+
+    static func main() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let pause = root.appendingPathComponent("privacy_pause.json")
+        let config = root.appendingPathComponent("inbox/chat/chat_allowlist.json")
+        try fm.createDirectory(at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
+        func write(_ s: String, _ url: URL) throws { try Data(s.utf8).write(to: url, options: .atomic) }
+        check(!CaptureBoundary.paused(in: root), "absent pause file")
+        try write(#"{"paused":true}"#, pause)
+        check(CaptureBoundary.paused(in: root))
+        try write(#"{"paused":true,"until_ms":1000}"#, pause)
+        check(CaptureBoundary.paused(in: root, now: 999))
+        check(!CaptureBoundary.paused(in: root, now: 1000))
+        try write(#"{"paused_until_ms":5000}"#, pause)
+        check(CaptureBoundary.paused(in: root, now: 100))
+        check(!CaptureBoundary.paused(in: root, now: 5000))
+        try write("{", pause)
+        check(CaptureBoundary.paused(in: root))
+        try fm.removeItem(at: pause)
+        try fm.createSymbolicLink(at: pause, withDestinationURL: config)
+        check(CaptureBoundary.paused(in: root))
+        try fm.removeItem(at: pause)
+
+        for invalid in ["{", #"{"ambient_ocr_enabled":1}"#, #"{"default_allowed_tier":true}"#,
+                        #"{"ambient_exclude_titles":"BAD"}"#, #"{"session_tiers":{"other":false}}"#] {
+            try write(invalid, config)
+            let p = ChatAmbientPolicy.load(from: root)
+            check(!p.ambientOcrEnabled && !p.ambientNotifEnabled && !p.captureArticlesEnabled)
+        }
+        try write(#"{"ocr_capture_all_local_only":false,"notif_capture_all_local_only":false,"ambient_watch_titles":["ORCHARD ROOM"]}"#, config)
+        let policy = ChatAmbientPolicy.load(from: root)
+        let title = "ORCHARD ROOM"
+        check(policy.isTitleAllowedForOCR(title))
+        check(!policy.isTitleAllowedForOCR("ORCHARD RO0M"))
+        check(!policy.isTitleAllowedForNotif("ORCHARD RO0M"))
+        check(policy.resolveSession(for: title, knownSessions: [("a", title), ("b", title)]) == nil)
+        check(policy.resolveSession(for: title, knownSessions: [("a", "ORCHARD RO0M")])?.sid != "a")
+        check(policy.resolveSession(for: title, knownSessions: [("archive", title)]) == nil)
+        var linked = policy
+        linked.sessionAliases[ChatAmbientPolicy.canonicalSessionID(for: title)] = "archive"
+        check(linked.resolveSession(for: title, knownSessions: [("archive", title)])?.sid == "archive")
+        check(!policy.articlesDefaultShareable)
+        var byID = policy
+        byID.ambientWatchTitles.removeAll()
+        byID.allowSessions = ["a"]
+        check(byID.isTitleAllowedForOCR(title, sid: "a"))
+        check(byID.isTitleAllowedForNotif(title, sid: "a"))
+        byID.sessionTiers["a"] = "private"
+        check(byID.resolvePrivacy(sessionID: "a", sessionName: title).tier == "local_only")
+        byID.ambientExcludeTitles.insert(ChatAmbientPolicy.canonicalSessionKey(for: title))
+        check(!byID.isTitleAllowedForOCR(title, sid: "a"))
+        check(!byID.isTitleAllowedForNotif(title, sid: "a"))
+        for url in ["http://example.com", "http://localhost@host", "http://localhost:70/?test",
+                    "file:///tmp/test", "https://127.0.0.1:10/p", "http://127.0.0.1:65536"] {
+            check(LocalHub.endpoint(url) == nil)
+        }
+        check(LocalHub.endpoint("http://127.0.0.1:8765/api/v2/events/batch")?.port == 8765)
+        check(EngineManager.acknowledged(["existing": 2, "deleted_skipped": 1], expected: 3) == 0)
+        check(EngineManager.acknowledged(["created": 1], expected: 2) == nil)
+        check(EngineManager.acknowledged(["created": true], expected: 1) == nil)
+        check(EngineManager.acknowledged(["updated": -1, "created": 2], expected: 1) == nil)
+
+        var segments = SamplingContinuity()
+        let initial = segments.token(window: 1, sid: "A", now: 0)
+        segments.observeUnchanged(now: 3)
+        segments.observeUnchanged(now: 6)
+        check(segments.token(window: 1, sid: "A", now: 9) == initial)
+        let switched = segments.token(window: 1, sid: "B", now: 12)
+        check(switched != initial)
+        let back = segments.token(window: 1, sid: "A", now: 15)
+        check(back != initial && back != switched)
+        segments.interrupt()
+        let resumed = segments.token(window: 1, sid: "A", now: 18)
+        check(resumed != back)
+        let gap = segments.token(window: 1, sid: "A", now: 33)
+        check(gap != resumed)
+        check(segments.token(window: 2, sid: "A", now: 36) != gap)
+
+        let endpoint = CommandLine.arguments.dropFirst().first
+        let engine = EngineManager(dataDir: root, baseURL: LocalHub.endpoint(endpoint ?? "http://127.0.0.1:1")!)
+        let paused = { CaptureBoundary.paused(in: root) }
+        let sensor = NativeWeChatOCRSensor(engine: engine, isPaused: paused, onCaptureSummary: { _, _ in })
+        let notif = NativeWeChatNotifSensor(engine: engine, isPaused: paused, onCaptureSummary: { _, _ in })
+        let image = frame()
+        let left = sensor.detectPaneLeft(cgImage: image, hasSidebar: true)
+        let floor = sensor.inputBoundary(cgImage: image, paneLeft: left)
+        check((0.29...0.33).contains(left) && floor == 0.20, "divider \(left), floor \(floor)")
+        let resized = frame(divider: 350)
+        check((0.35...0.37).contains(sensor.inputBoundary(cgImage: resized, paneLeft: left)), "resized draft")
+        let hash = sensor.computeFrameHash(cgImage: image, paneLeft: left)
+        check(!hash.isEmpty && hash == sensor.computeFrameHash(cgImage: frame(draft: "NEW DRAFT"), paneLeft: left))
+        let edited = frame(messages: ["APPLE ALPHA", "BLUE BERRY", "PLUM PEAK"])
+        check(hash != sensor.computeFrameHash(cgImage: edited, paneLeft: left))
+        func recognize(_ input: CGImage, title: String? = nil) throws -> [[String: Any]] {
+            try sensor.recognizeChat(input, paneLeft: left, inputFloor: sensor.inputBoundary(cgImage: input, paneLeft: left),
+                                     window: 1, windowTitle: title, policy: policy)?.1 ?? []
+        }
+        let events = try recognize(image)
+        func texts(_ items: [[String: Any]]) -> [String] {
+            items.compactMap { ($0["content"] as? [String: String])?["text"] }
+        }
+        func source(_ event: [String: Any]) -> String { (event["provenance"] as! [String: String])["source_id"]! }
+        check(texts(events) == ["APPLE ALPHA", "BLUE BERRY", "PLUM PEAR"], "Vision \(texts(events))")
+        check((events[1]["actor"] as? String) == "self")
+        check(events.allSatisfy { ($0["privacy"] as? [String: Any])?["tier"] as? String == "local_only" })
+        check(try recognize(image, title: "PRIVATE ROOM").isEmpty)
+        check(try recognize(frame(title: "OTHER ROOM")).isEmpty)
+        check(try texts(recognize(resized)) == texts(events))
+        engine.replaceKnownSessions([("a", title), ("b", title)])
+        check(try recognize(image).isEmpty)
+        engine.replaceKnownSessions([])
+        try write(#"{"paused":true}"#, pause)
+        check(try recognize(image).isEmpty)
+        check(notif.bannerEvent(lines: ["微信", title, "APPLE ALPHA"], policy: policy) == nil)
+        try fm.removeItem(at: pause)
+        sensor.setWeChatFrontmost(false)
+        let replay = try recognize(image)
+        check(events.map(source) == replay.map(source))
+        check((events[0]["episode_id"] as? String) != (replay[0]["episode_id"] as? String))
+        let scroll = try recognize(frame(messages: ["PLUM PEAR", "BLUE BERRY", "GREEN MELON"]))
+        check(texts(scroll) == ["PLUM PEAR", "BLUE BERRY", "GREEN MELON"], "scroll \(texts(scroll))")
+        check(source(events[2]) == source(scroll[0]))
+        check((replay[0]["episode_id"] as? String) == (scroll[0]["episode_id"] as? String))
+        let repeated = try recognize(frame(messages: ["APPLE ALPHA", "APPLE ALPHA", "APPLE ALPHA"]))
+        check(Set(repeated.map(source)).count == 3)
+        check(notif.bannerEvent(lines: ["微信", title, "[草稿] not sent"], policy: policy) == nil)
+        check(notif.bannerEvent(lines: ["WeChat", "OTHER ROOM", "hidden"], policy: policy) == nil)
+        check(notif.bannerEvent(lines: ["Other", "微信", title, "private"], policy: policy) == nil)
+        let banner = notif.bannerEvent(lines: ["微信", title, "APPLE ALPHA"], policy: policy)!
+        check(notif.bannerEvent(lines: ["微信，ORCHARD ROOM，APPLE ALPHA"], policy: policy) != nil)
+
+        if endpoint != nil {
+            // Loopback harness injects a 503, a redirect and an incomplete acknowledgement before accepting.
+            check(await engine.ingestBatch(events, while: { false }) == nil)
+            for _ in 0..<3 { check(await engine.ingestBatch(events, while: { true }) == nil) }
+            check(await engine.ingestBatch(events, while: { true }) == 3, "retry must deliver all three")
+            check(await engine.ingestBatch(replay, while: { true }) == 0)
+            check(await engine.ingestBatch([banner], while: { true }) == 0)
+            check(await engine.ingestBatch(scroll, while: { true }) == 1)
+            check(await engine.ingestBatch(repeated, while: { true }) == 2)
+            try write(#"{"paused":true}"#, pause)
+            check(await engine.ingestBatch(events, while: { true }) == nil)
+        }
+        print("ControlledCapture checks=\(checks) vision=3/3 new_after_scroll=1 repeated_actor_occurrences=3 private_leaks=0")
+    }
+}
