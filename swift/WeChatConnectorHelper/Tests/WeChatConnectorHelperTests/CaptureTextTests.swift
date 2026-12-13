@@ -137,11 +137,25 @@ final class CaptureTextTests: XCTestCase {
 
     func testNotificationDoesNotPromoteAnEmptyTitleOrMaskedBody() {
         for lines in [["微信", "\u{E111}", "合成角色", "好"], ["微信", room, "\u{E111}\u{FFFD}"],
+                      ["微信", room, "[草\u{200C}稿] 文本"], ["微信", room, "合成: [图\u{200D}片]"],
                       ["微信", room, "\u{202E}[草稿] 文本"], ["微信", room, "[图\u{200D}片]"]] {
             XCTAssertNil(notif.bannerEvent(lines: lines, policy: policy))
         }
         policy.ambientExcludeTitles = ["fixtureroom"]
         XCTAssertNil(notif.bannerEvent(lines: ["微信", "Fixture\rRoom", "好"], policy: policy))
+    }
+
+    func testJoinedEmojiInCapturedHeadersAndMessages() throws {
+        let title = "合成 👨‍👩‍👧‍👦 A\u{200C}B"
+        for body in ["👩‍💻!", "👨‍👩‍👧‍👦", "A\u{200C}B"] {
+            let banner = try XCTUnwrap(notif.bannerEvent(lines: ["微信", title, body], policy: policy))
+            let bubble = try XCTUnwrap(events([item(title, y: 0.91), item(body)], header: true).first)
+            for event in [banner, bubble] {
+                XCTAssertEqual((event["context"] as? Event)?["session_name"] as? String, title)
+                XCTAssertEqual((event["content"] as? Event)?["text"] as? String, body)
+            }
+        }
+        XCTAssertTrue(texts([item("[草\u{200D}稿] 文本"), item("[图\u{200C}片]", y: 0.5)]).isEmpty)
     }
 
     func testCachedDisplayNameCleanupRetainsPrivacyOverride() throws {

@@ -27,6 +27,12 @@ enum WeChatText {
         text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
+    /// Ignore join controls only when matching UI placeholders, never in captured text.
+    static func uiMarker(_ text: String) -> String {
+        String(text.unicodeScalars.filter { !$0.properties.isJoinControl })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func sanitize(_ raw: String, as field: Field) -> String {
         var text = ""
         var keepMarks = false
@@ -38,7 +44,7 @@ enum WeChatText {
                 continue
             }
             switch scalar.value {
-            case 0...8, 11...31, 0x7F, 0xFFFD, 0xFEFF, 0x200B...0x200F, 0x202A...0x202E,
+            case 0...8, 11...31, 0x7F, 0xFFFD, 0xFEFF, 0x200B, 0x200E, 0x200F, 0x202A...0x202E,
                  0x2066...0x2069, 0xE000...0xF8FF:
                 continue
             default: break
@@ -77,7 +83,7 @@ enum OCRQuality {
             case 0x4E00...0x9FFF: hasHan = true
             case 0xC0...0x24F, 0x400...0x4FF: hasForeignGlyph = true
             default:
-                if scalar.properties.isVariationSelector { continue }
+                if scalar.properties.isVariationSelector || scalar.properties.isJoinControl { continue }
                 if scalar.properties.generalCategory == .nonspacingMark { hasForeignGlyph = true }
             }
             total += 1

@@ -137,6 +137,11 @@ final class NativeWeChatNotifSensor {
         }
     }
 
+    private static func isMessageBody(_ text: String) -> Bool {
+        let marker = WeChatText.uiMarker(text)
+        return !marker.isEmpty && !marker.hasPrefix("[草稿]") && !maskedBodies.contains(marker)
+    }
+
     func bannerEvent(lines rawLines: [String], policy: ChatAmbientPolicy) -> [String: Any]? {
         guard !isPaused(), policy.ambientNotifEnabled else { return nil }
         let cleaned = rawLines
@@ -163,13 +168,12 @@ final class NativeWeChatNotifSensor {
         let rawTitle = WeChatText.sanitize(parts[0], as: .title)
         let subtitle = parts.count >= 3 ? WeChatText.sanitize(parts[1], as: .title) : ""
         let rawBody = WeChatText.sanitize(parts.count >= 3 ? parts[2...].joined(separator: "\n") : parts[1], as: .body)
-        guard !rawBody.hasPrefix("[草稿]") else { return nil }
         let cleanBody = rawBody.replacingOccurrences(
             of: #"^\[(?:\d+条|有人@我)\]\s*"#,
             with: "",
             options: .regularExpression
         ).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanBody.isEmpty && !Self.maskedBodies.contains(cleanBody) else { return nil }
+        guard Self.isMessageBody(cleanBody) else { return nil }
 
         let normName = ChatAmbientPolicy.normalizeTitle(rawTitle)
         guard let resolved = policy.resolveSession(for: rawTitle, knownSessions: engine.snapshotKnownSessions(), fromOCR: false),
@@ -195,7 +199,7 @@ final class NativeWeChatNotifSensor {
                 bodyText = candBody
             }
         }
-        guard !bodyText.isEmpty && !Self.maskedBodies.contains(bodyText) else { return nil }
+        guard Self.isMessageBody(bodyText) else { return nil }
 
         let sid = resolved.sid
         let finalName = resolved.name

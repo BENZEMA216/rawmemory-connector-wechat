@@ -270,7 +270,7 @@ final class EngineManager: @unchecked Sendable {
             with: "",
             options: .regularExpression
         )
-        s = s.replacingOccurrences(of: #"[\u200B-\u200D\uFEFF]"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"[\u200B\uFEFF]"#, with: "", options: .regularExpression)
         s = s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         return s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }

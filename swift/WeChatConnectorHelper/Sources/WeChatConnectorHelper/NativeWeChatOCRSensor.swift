@@ -661,8 +661,9 @@ final class NativeWeChatOCRSensor {
         for ln in lines {
             let txt = ln.text
             guard OCRQuality.accepts(txt) else { continue }
-            if txt.hasPrefix("[草稿]") { continue }
-            if Self.chromeExact.contains(txt) || Self.noiseExact.contains(txt) { continue }
+            let marker = WeChatText.uiMarker(txt)
+            if marker.hasPrefix("[草稿]") { continue }
+            if Self.chromeExact.contains(marker) || Self.noiseExact.contains(marker) { continue }
             let relLeft = (ln.x - paneLeft) / paneWidth
             let relRight = (ln.x + ln.w - paneLeft) / paneWidth
             let relCenter = (relLeft + relRight) / 2.0

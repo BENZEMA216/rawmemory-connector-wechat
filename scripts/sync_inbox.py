@@ -32,10 +32,24 @@ def decode_export(data: bytes) -> str:
 
 
 _HIDDEN = re.compile(
-    r"[\x00-\x08\x0b-\x1f\x7f\ufffd\ufeff\u200b-\u200f\u202a-\u202e\u2066-\u2069\ue000-\uf8ff]"
+    r"[\x00-\x08\x0b-\x1f\x7f\ufffd\ufeff\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ue000-\uf8ff]"
 )
 _ENTITY = re.compile(r"&(?:amp|lt|gt|quot|apos|nbsp|#[0-9]{1,10}|#[xX][0-9a-fA-F]{1,8});")
-_ENVELOPE = re.compile(r"<\s*/?\s*(?:\w+:)?(?:sysmsg|revokemsg|pat|appmsg|msg)\b", re.I)
+# An isolated tag in prose is not an envelope. Attributes and known child
+# elements also identify truncated cards, which must not leak as raw markup.
+_ENVELOPE = re.compile(r"""
+    \A(?:[\w.@-]+:[ \t]*\n\s*)?(?:<\?xml\b[^>]*\?>\s*)?
+    (?P<xml>
+        (?:<!\s*(?:DOCTYPE|ENTITY)\b.*?)?
+        <(?P<root>(?:[\w.-]+:)?(?:sysmsg|revokemsg|pat|appmsg|msg))
+        (?:
+            \s*/>\Z
+          | \s*>.*</(?P=root)\s*>\Z
+          | \s+[\w:.-]+\s*=
+          | \s*>\s*<(?:[\w.-]+:)?(?:appmsg|sysmsg|revokemsg|pat|title|des|url|img|voicemsg|videomsg|emoji)\b
+        )
+    )
+""", re.I | re.S | re.X)
 _MARKUP = re.compile(r"<[/!?a-zA-Z][^>]*>")
 
 
@@ -63,13 +77,16 @@ def sanitize_text(text: str, *, title: bool = False) -> str:
 
 def clean_message(text: str) -> str:
     """Return plain message text or whitelisted link fields. Empty means skip the row."""
-    if not _ENVELOPE.search(text):
+    raw = _HIDDEN.sub("", text.replace("\r\n", "\n").replace("\r", "\n")).strip()
+    envelope = _ENVELOPE.match(raw)
+    if not envelope:
         text = sanitize_text(text)
-        if not _ENVELOPE.search(text):
+        envelope = _ENVELOPE.match(text)
+        if not envelope:
             return text
 
-    # Reject malformed/system envelopes and declarations instead of exposing raw metadata.
-    text = _HIDDEN.sub("", text.replace("\r\n", "\n").replace("\r", "\n")).strip()
+    # Strip the optional sender and XML declaration before parsing the full root.
+    text = envelope.string[envelope.start("xml"):]
     if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", text, re.I):
         return ""
     # WeChat exports contain both bare '&' in URLs and escaped fields. Preserve the
