@@ -159,9 +159,10 @@ final class NativeWeChatNotifSensor {
         }
         guard parts.count >= 2 else { return nil }
 
-        let rawTitle = parts[0]
-        let subtitle = parts.count >= 3 ? parts[1] : ""
-        let rawBody = parts.count >= 3 ? parts[2...].joined(separator: "\n") : parts[1]
+        // Preserve AX field positions even when sanitization removes an entire title or sender.
+        let rawTitle = WeChatText.sanitize(parts[0], as: .title)
+        let subtitle = parts.count >= 3 ? WeChatText.sanitize(parts[1], as: .title) : ""
+        let rawBody = WeChatText.sanitize(parts.count >= 3 ? parts[2...].joined(separator: "\n") : parts[1], as: .body)
         guard !rawBody.hasPrefix("[草稿]") else { return nil }
         let cleanBody = rawBody.replacingOccurrences(
             of: #"^\[(?:\d+条|有人@我)\]\s*"#,
@@ -171,21 +172,22 @@ final class NativeWeChatNotifSensor {
         guard !cleanBody.isEmpty && !Self.maskedBodies.contains(cleanBody) else { return nil }
 
         let normName = ChatAmbientPolicy.normalizeTitle(rawTitle)
-        guard let resolved = policy.resolveSession(for: normName, knownSessions: engine.snapshotKnownSessions()),
+        guard let resolved = policy.resolveSession(for: rawTitle, knownSessions: engine.snapshotKnownSessions(), fromOCR: false),
               policy.isTitleAllowedForNotif(normName, sid: resolved.sid) else { return nil }
         let nowSec = Date().timeIntervalSince1970
 
         // Group sender split ("Alice: 明天十点同步")
         var isGroup = rawTitle.range(of: #"[（(]\d+[）)]$"#, options: .regularExpression) != nil
-        var actor = normName
+        var actor = ChatAmbientPolicy.displayTitle(rawTitle)
         var bodyText = cleanBody
-        if !subtitle.isEmpty && subtitle != normName {
+        if !subtitle.isEmpty && subtitle != normName && subtitle != actor {
             isGroup = true
             actor = subtitle
-        } else if let colonIdx = cleanBody.firstIndex(where: { $0 == ":" || $0 == "：" }) {
-            let candSender = String(cleanBody[..<colonIdx]).trimmingCharacters(in: .whitespaces)
+        } else if let colonIdx = cleanBody.firstIndex(where: { $0 == ":" || $0 == "：" }),
+                  !OCRQuality.looksLikeCode(cleanBody) {
+            let candSender = WeChatText.singleLine(String(cleanBody[..<colonIdx]))
             let candBody = String(cleanBody[cleanBody.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)
-            if !candSender.isEmpty && candSender.count <= 36 && !candBody.isEmpty
+            if !candSender.isEmpty && candSender.count <= 36 && !candBody.isEmpty && !candBody.hasPrefix("//")
                 && !candSender.lowercased().hasPrefix("http") && Int(candSender) == nil
             {
                 isGroup = true
@@ -197,9 +199,9 @@ final class NativeWeChatNotifSensor {
 
         let sid = resolved.sid
         let finalName = resolved.name
-        engine.rememberKnownSession(sid: sid, name: finalName)
+        engine.rememberKnownSession(sid: sid, name: resolved.policyName)
 
-        let (tier, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: finalName)
+        let (tier, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: resolved.policyName)
         let tsMs = Int64(nowSec * 1000.0)
         // 10-minute bucket ensures un-dismissed banners staying in Notification Center hash to the same source_id
         let tenMinBucket = tsMs / 600_000

@@ -288,8 +288,10 @@ final class NativeWeChatOCRSensor {
     func recognizeChat(_ image: CGImage, paneLeft: Double, inputFloor: Double, window: UInt32,
                        windowTitle: String?, policy: ChatAmbientPolicy) throws -> (String, [[String: Any]])? {
         guard policy.ambientOcrEnabled, !isPaused(),
-              let title = try detectHeaderTitle(cgImage: image, paneLeft: paneLeft),
-              windowTitle.map({ ChatAmbientPolicy.canonicalSessionKey(for: $0) ==
+              let rawTitle = try detectHeaderTitle(cgImage: image, paneLeft: paneLeft)
+        else { return nil }
+        let title = WeChatText.singleLine(WeChatText.sanitize(rawTitle, as: .ocrTitle))
+        guard windowTitle.map({ ChatAmbientPolicy.canonicalSessionKey(for: WeChatText.sanitize($0, as: .title)) ==
                   ChatAmbientPolicy.canonicalSessionKey(for: title) }) ?? true,
               let resolved = policy.resolveSession(for: title, knownSessions: engine.snapshotKnownSessions()),
               policy.isTitleAllowedForOCR(title, sid: resolved.sid)
@@ -297,7 +299,7 @@ final class NativeWeChatOCRSensor {
         // Vision uses bottom-left coordinates. Discard sidebar and draft input before recognizing chat text.
         let area = CGRect(x: paneLeft, y: inputFloor, width: 1 - paneLeft, height: 0.875 - inputFloor)
         let obs = try runVisionOCR(on: image, probeGreen: true, region: area)
-        return buildEvents(observations: obs, paneLeft: paneLeft, overrideTitle: title, policy: policy,
+        return buildEvents(observations: obs, paneLeft: paneLeft, overrideTitle: rawTitle, policy: policy,
                            window: window, inputFloor: inputFloor)
     }
 
@@ -414,6 +416,17 @@ final class NativeWeChatOCRSensor {
         var h: Double
         var confidence: Float
         var isGreen: Bool
+
+        func cleaned(header: Bool = false) -> ObsItem? {
+            guard confidence >= (header ? 0.35 : 0.30) else { return nil }
+            var item = self
+            item.text = WeChatText.sanitize(text, as: header ? .ocrTitle : .ocr)
+            guard item.text.unicodeScalars.count > 3 || confidence >= 0.50 else { return nil }
+            // Vision often reads a group's member count as a separate, punctuation-heavy fragment.
+            let memberCount = header && item.text.range(of: #"^[（(]\d+[）)]$"#, options: .regularExpression) != nil
+            guard memberCount || OCRQuality.accepts(item.text, title: header) else { return nil }
+            return item
+        }
     }
 
     private struct RGBABuffer {
@@ -526,7 +539,8 @@ final class NativeWeChatOCRSensor {
         )
         guard let cropped = cgImage.cropping(to: rect) else { return nil }
         let obs = try runVisionOCR(on: cropped, probeGreen: false)
-            .filter { $0.confidence >= 0.35 && $0.x <= 0.35 }
+            .filter { $0.x <= 0.35 }
+            .compactMap { $0.cleaned(header: true) }
             .sorted { ($0.x, -$0.y) < ($1.x, -$1.y) }
         return obs.first?.text
     }
@@ -552,37 +566,25 @@ final class NativeWeChatOCRSensor {
         paneWidth: Double,
         maxStartRelX: Double
     ) -> String? {
-        let candidates = observations
-            .filter { $0.confidence >= 0.30 && !Self.chromeExact.contains($0.text) }
+        // Group before filtering: losing a noisy suffix could turn a different chat into an allowed title.
+        let candidates = observations.filter { ($0.x - paneLeft) / paneWidth <= 0.72 && !Self.chromeExact.contains($0.text) }
             .sorted { ($0.x, -$0.y) < ($1.x, -$1.y) }
-        guard !candidates.isEmpty else { return nil }
-
-        // Merge horizontally adjacent fragments on the same title line (e.g. "群名" + "(12)" or CJK + ASCII)
-        var merged: [ObsItem] = []
-        for ob in candidates {
-            let relLeft = (ob.x - paneLeft) / paneWidth
-            if relLeft > 0.72 { continue }
-            if var prev = merged.last,
-               abs(prev.y - ob.y) <= 0.12,
-               ob.x >= prev.x,
-               (ob.x - (prev.x + prev.w)) <= 0.06 * paneWidth
-            {
-                prev.text = "\(prev.text) \(ob.text)".trimmingCharacters(in: .whitespaces)
-                prev.w = max(prev.w, (ob.x + ob.w) - prev.x)
-                prev.h = max(prev.h, ob.h)
-                prev.confidence = max(prev.confidence, ob.confidence)
-                merged[merged.count - 1] = prev
+        var groups: [[ObsItem]] = []
+        for item in candidates {
+            if let prev = groups.last?.last, abs(prev.y - item.y) <= 0.12,
+               item.x - (prev.x + prev.w) <= 0.06 * paneWidth {
+                groups[groups.count - 1].append(item)
             } else {
-                merged.append(ob)
+                groups.append([item])
             }
         }
 
-        for item in merged {
-            let relLeft = (item.x - paneLeft) / paneWidth
-            if relLeft > maxStartRelX { continue }
-            if ChatAmbientPolicy.isPlausibleChatTitle(item.text) {
-                return item.text
-            }
+        for group in groups {
+            guard let first = group.first, (first.x - paneLeft) / paneWidth <= maxStartRelX else { continue }
+            let fragments = group.compactMap { $0.cleaned(header: true)?.text }
+            guard fragments.count == group.count,
+                  ChatAmbientPolicy.isPlausibleChatTitle(fragments.joined(separator: " ")) else { continue }
+            return group.map(\.text).joined(separator: " ")
         }
         return nil
     }
@@ -599,36 +601,28 @@ final class NativeWeChatOCRSensor {
         var headerObs: [ObsItem] = []
         var chatObs: [ObsItem] = []
         for raw in observations {
-            if raw.confidence < 0.20 { continue }
             if raw.x < paneLeft || raw.x + raw.w > 1 { continue }
             if raw.y < inputFloor { continue }
             if raw.y >= 0.875 {
                 headerObs.append(raw)
-            } else if raw.y + raw.h <= 0.875 {
-                chatObs.append(raw)
+            } else if raw.y + raw.h <= 0.875, let cleaned = raw.cleaned() {
+                chatObs.append(cleaned)
             }
         }
 
-        var rawTitle = overrideTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if rawTitle.isEmpty || !ChatAmbientPolicy.isPlausibleChatTitle(rawTitle) {
-            rawTitle = Self.selectLeftHeaderTitle(
-                from: headerObs,
-                paneLeft: paneLeft,
-                paneWidth: paneWidth,
-                maxStartRelX: 0.24
-            ) ?? ""
-        }
+        let selected = overrideTitle ?? Self.selectLeftHeaderTitle(
+            from: headerObs, paneLeft: paneLeft, paneWidth: paneWidth, maxStartRelX: 0.24
+        )
         // NEVER fall back to "微信当前窗口" — skip non-chat / blank frames cleanly!
-        guard !rawTitle.isEmpty, ChatAmbientPolicy.isPlausibleChatTitle(rawTitle) else {
-            return nil
-        }
-        guard !isPaused(), let resolved = policy.resolveSession(for: rawTitle, knownSessions: engine.snapshotKnownSessions()),
+        guard !isPaused(), let selected else { return nil }
+        let rawTitle = WeChatText.sanitize(selected, as: .ocrTitle)
+        guard let resolved = policy.resolveSession(for: rawTitle, knownSessions: engine.snapshotKnownSessions()),
               policy.isTitleAllowedForOCR(rawTitle, sid: resolved.sid) else { return nil }
         let normName = resolved.name
         let sid = resolved.sid
-        engine.rememberKnownSession(sid: sid, name: normName)
+        engine.rememberKnownSession(sid: sid, name: resolved.policyName)
         let isGroup = rawTitle.range(of: #"[（(]\d+[）)]$"#, options: .regularExpression) != nil
-        let (tier, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: normName)
+        let (tier, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: resolved.policyName)
 
         chatObs.sort { (-($0.y * 1000).rounded(), $0.x) < (-($1.y * 1000).rounded(), $1.x) }
 
@@ -666,6 +660,7 @@ final class NativeWeChatOCRSensor {
 
         for ln in lines {
             let txt = ln.text
+            guard OCRQuality.accepts(txt) else { continue }
             if txt.hasPrefix("[草稿]") { continue }
             if Self.chromeExact.contains(txt) || Self.noiseExact.contains(txt) { continue }
             let relLeft = (ln.x - paneLeft) / paneWidth
@@ -685,7 +680,7 @@ final class NativeWeChatOCRSensor {
                 && pendingSender == nil
                 && (bubbles.isEmpty || bubbles.last!.side != "peer" || (bubbles.last!.yBottom - (ln.y + ln.h)) > max(0.032, ln.h * 1.9))
             {
-                pendingSender = (txt, ln.y)
+                pendingSender = (WeChatText.singleLine(txt), ln.y)
                 continue
             }
             let yTop = ln.y + ln.h
@@ -740,7 +735,7 @@ final class NativeWeChatOCRSensor {
         var events: [[String: Any]] = []
         for (idx, b) in bubbles.enumerated() {
             let body = b.lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if body.isEmpty || Self.noiseExact.contains(body) { continue }
+            guard !Self.noiseExact.contains(body), OCRQuality.accepts(body) else { continue }
             let actor = b.side == "self" ? "self" : (b.senderLabel ?? (isGroup ? "peer" : normName))
             let sender = isGroup && b.side != "self" ? "|\(actor)" : ""
             let key = "wx_vis|\(sid)|\(dayStr)|\(b.side)|\(EngineManager.normalizeMessageForDedup(body))\(sender)"
@@ -786,7 +781,7 @@ final class NativeWeChatOCRSensor {
             if let p = proj { ev["project"] = p }
             events.append(ev)
         }
-        return (normName, events)
+        return events.isEmpty ? nil : (normName, events)
     }
 
     // MARK: - Dedicated Non-Chat Surface Parsers (Moments / Official Account Articles / Favorites / Channels / MiniProgram)
@@ -808,7 +803,7 @@ final class NativeWeChatOCRSensor {
                 lines.append(ob)
             }
         }
-        return lines
+        return lines.filter { OCRQuality.accepts($0.text) }
     }
 
     private func utcDayString() -> String {
@@ -823,9 +818,8 @@ final class NativeWeChatOCRSensor {
         observations: [ObsItem],
         policy: ChatAmbientPolicy
     ) -> (String, [[String: Any]])? {
-        let filtered = observations.filter { ob in
-            ob.confidence >= 0.25
-                && ob.x >= 0.04 && (ob.x + ob.w) <= 0.98
+        let filtered = observations.compactMap { $0.cleaned() }.filter { ob in
+            ob.x >= 0.04 && (ob.x + ob.w) <= 0.98
                 && ob.y >= 0.04 && ob.y <= 0.91
                 && !Self.momentsChromeExact.contains(ob.text)
         }
@@ -884,11 +878,11 @@ final class NativeWeChatOCRSensor {
                first.rangeOfCharacter(from: puncChars) == nil,
                !first.contains("http")
             {
-                author = first
+                author = WeChatText.singleLine(first)
                 bodyLines = Array(post.lines.dropFirst())
             }
             let body = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard body.count >= 6 else { continue }
+            guard body.count >= 6, OCRQuality.accepts(body) else { continue }
 
             let fp = EngineManager.sha256Prefix("wx_mom|\(dayStr)|\(author)|\(body)", length: 20)
             if !rememberSurfaceFingerprint("mom:\(fp)") { continue }
@@ -940,9 +934,8 @@ final class NativeWeChatOCRSensor {
         windowTitle: String,
         policy: ChatAmbientPolicy
     ) -> (String, [[String: Any]])? {
-        let filtered = observations.filter { ob in
-            ob.confidence >= 0.25
-                && ob.x >= 0.03 && (ob.x + ob.w) <= 0.98
+        let filtered = observations.compactMap { $0.cleaned() }.filter { ob in
+            ob.x >= 0.03 && (ob.x + ob.w) <= 0.98
                 && ob.y >= 0.03 && ob.y <= 0.93
                 && !Self.articleChromeExact.contains(ob.text)
         }
@@ -950,7 +943,7 @@ final class NativeWeChatOCRSensor {
         guard !lines.isEmpty else { return nil }
 
         // Resolve clean article title from macOS window title or top prominent line
-        var title = windowTitle
+        var title = WeChatText.sanitize(windowTitle, as: .title)
             .replacingOccurrences(of: #"\s*[-|–—]\s*(微信|WeChat)$"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let genericTitles: Set<String> = ["", "微信", "wechat", "公众号", "看一看", "搜一搜", "网页"]
@@ -961,6 +954,7 @@ final class NativeWeChatOCRSensor {
                 title = first.text
             }
         }
+        title = WeChatText.singleLine(title)
         guard title.count >= 2 else { return nil }
         if title.count > 120 { title = String(title.prefix(120)) }
 
@@ -972,7 +966,7 @@ final class NativeWeChatOCRSensor {
                 let candidate = ln.text.replacingOccurrences(of: dateHintRe, with: "", options: .regularExpression)
                     .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·|-—原创")))
                 if !candidate.isEmpty && candidate.count <= 24 {
-                    accountName = candidate
+                    accountName = WeChatText.singleLine(candidate)
                     break
                 }
             }
@@ -982,20 +976,23 @@ final class NativeWeChatOCRSensor {
         var paragraphs: [String] = []
         var cur: [String] = []
         var prevBottom = 1.0
+        func flushParagraph() {
+            if OCRQuality.accepts(cur.joined(separator: "\n")) {
+                paragraphs.append(cur.joined(separator: " "))
+            }
+            cur.removeAll(keepingCapacity: true)
+        }
         for ln in lines {
             let txt = ln.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if txt.isEmpty || txt == title || Self.articleChromeExact.contains(txt) { continue }
             let gap = prevBottom - (ln.y + ln.h)
             if !cur.isEmpty && gap > max(0.025, ln.h * 1.55) {
-                paragraphs.append(cur.joined(separator: " "))
-                cur.removeAll(keepingCapacity: true)
+                flushParagraph()
             }
             cur.append(txt)
             prevBottom = ln.y
         }
-        if !cur.isEmpty {
-            paragraphs.append(cur.joined(separator: " "))
-        }
+        flushParagraph()
 
         let articleID = "wx_art_\(EngineManager.sha256Prefix(title.lowercased(), length: 14))"
         let freshParagraphs = filterNewArticleParagraphs(articleID: articleID, paragraphs: paragraphs)
@@ -1055,9 +1052,8 @@ final class NativeWeChatOCRSensor {
         paneLeft: Double,
         policy: ChatAmbientPolicy
     ) -> (String, [[String: Any]])? {
-        let filtered = observations.filter { ob in
-            ob.confidence >= 0.28
-                && ob.x >= paneLeft && (ob.x + ob.w) <= 0.98
+        let filtered = observations.compactMap { $0.cleaned() }.filter { ob in
+            ob.x >= paneLeft && (ob.x + ob.w) <= 0.98
                 && ob.y >= 0.04 && ob.y <= 0.92
                 && !Self.chromeExact.contains(ob.text)
                 && !Self.articleChromeExact.contains(ob.text)
@@ -1085,16 +1081,16 @@ final class NativeWeChatOCRSensor {
             return nil
         }
 
-        let cleanWinTitle = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanWinTitle = WeChatText.sanitize(windowTitle, as: .title)
         let title = (!cleanWinTitle.isEmpty && cleanWinTitle != "微信" && cleanWinTitle != "WeChat")
             ? cleanWinTitle
-            : (lines.first?.text ?? defaultName)
+            : WeChatText.singleLine(lines.first?.text ?? defaultName)
         let body = lines
             .map { $0.text }
             .filter { $0 != title }
             .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard body.count >= 12 else { return nil }
+        guard body.count >= 12, OCRQuality.accepts(body) else { return nil }
 
         let dayStr = utcDayString()
         let sid = "wx_surface_\(surfaceKey)"

@@ -37,13 +37,19 @@ struct ChatAmbientPolicy: Equatable {
     private static let iconArtifactGlyphs = CharacterSet(charactersIn: "□▢◯⊕⊗✕×≡⋮⋯▸▾◂▴⊞⊡🔔🔕📌···…")
     private static let singleBoxGlyphs: Set<Character> = ["回", "口", "囗", "十", "一", "二", "三", "丨", "日", "目", "田"]
 
-    static func normalizeTitle(_ raw: String) -> String {
+    static func displayTitle(_ raw: String) -> String {
         var s = raw.precomposedStringWithCompatibilityMapping
         s = s.unicodeScalars.filter { !iconArtifactGlyphs.contains($0) }.map(String.init).joined()
-        s = s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        s = WeChatText.singleLine(s)
         if let range = s.range(of: #"\s*[（(]\d+[）)]$"#, options: .regularExpression) {
             s.removeSubrange(range)
         }
+        return s
+    }
+
+    static func normalizeTitle(_ raw: String) -> String {
+        // Keep historical matching keys stable without removing spaces from the displayed title.
+        var s = displayTitle(raw)
         s = s.replacingOccurrences(of: #"([\p{Han}])\s+([A-Za-z0-9])"#, with: "$1$2", options: .regularExpression)
         s = s.replacingOccurrences(of: #"([A-Za-z0-9])\s+([\p{Han}])"#, with: "$1$2", options: .regularExpression)
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -62,9 +68,11 @@ struct ChatAmbientPolicy: Equatable {
         return "wx_amb_\(hex.prefix(12))"
     }
 
-    static func isPlausibleChatTitle(_ raw: String) -> Bool {
+    static func isPlausibleChatTitle(_ raw: String, fromOCR: Bool = true) -> Bool {
+        // Compatibility normalization can silently turn a hallucinated glyph into a common name.
+        if fromOCR && !OCRQuality.accepts(raw, title: true) { return false }
         let norm = normalizeTitle(raw)
-        if norm.isEmpty { return false }
+        if norm.isEmpty || (fromOCR && norm != raw && !OCRQuality.accepts(norm, title: true)) { return false }
         let lower = norm.lowercased()
         if nonChatTitles.contains(lower) || norm.hasSuffix("的聊天记录") { return false }
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") { return false }
@@ -93,9 +101,11 @@ struct ChatAmbientPolicy: Equatable {
     }
 
     /// A similar name can guide manual review, but may not inherit a different chat's data or grant.
-    func resolveSession(for rawTitle: String, knownSessions: [(sid: String, name: String)]) -> (sid: String, name: String)? {
+    func resolveSession(for rawTitle: String, knownSessions: [(sid: String, name: String)],
+                        fromOCR: Bool = true) -> (sid: String, name: String, policyName: String)? {
+        guard Self.isPlausibleChatTitle(rawTitle, fromOCR: fromOCR) else { return nil }
         let norm = Self.normalizeTitle(rawTitle)
-        guard Self.isPlausibleChatTitle(norm), !isTitleExcluded(norm) else { return nil }
+        guard !isTitleExcluded(norm) else { return nil }
         let key = Self.canonicalSessionKey(for: norm)
         let defaultSID = Self.canonicalSessionID(for: norm)
         let matching = knownSessions.filter { Self.canonicalSessionKey(for: $0.name) == key }
@@ -105,9 +115,11 @@ struct ChatAmbientPolicy: Equatable {
         // Only an explicit user link may connect an ambient header with an imported identity.
         let sid = target.map { sessionAliases[$0] ?? $0 } ?? defaultSID
         guard identities.isEmpty || identities.contains(sid) else { return nil }
-        let display = sessionDisplayNames[sid] ?? knownSessions.first(where: { $0.sid == sid })?.name ?? norm
-        guard !sid.isEmpty, !isTitleExcluded(display) else { return nil }
-        return (sid, display)
+        // Keep the original policy key for per-name privacy overrides even if an old cached label is dirty.
+        let name = sessionDisplayNames[sid] ?? knownSessions.first(where: { $0.sid == sid })?.name ?? norm
+        let display = name == norm ? Self.displayTitle(rawTitle) : WeChatText.sanitize(name, as: .title)
+        guard !sid.isEmpty, !display.isEmpty, !isTitleExcluded(name), !isTitleExcluded(display) else { return nil }
+        return (sid, display, name)
     }
 
     func resolvePrivacy(sessionID: String, sessionName: String) -> (tier: String, project: String?) {
@@ -140,7 +152,7 @@ struct ChatAmbientPolicy: Equatable {
     }
 
     func isTitleAllowedForNotif(_ title: String, sid: String? = nil) -> Bool {
-        guard Self.isPlausibleChatTitle(title) else { return false }
+        guard Self.isPlausibleChatTitle(title, fromOCR: false) else { return false }
         if isTitleExcluded(title) { return false }
         guard ambientNotifEnabled else { return false }
         if notifCaptureAllLocalOnly || sid.map(allowSessions.contains) == true { return true }

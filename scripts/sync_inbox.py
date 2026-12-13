@@ -1,10 +1,102 @@
 #!/usr/bin/env python3
-"""Trigger archive inbox sync via Raw Memory's local HTTP API."""
+"""Trigger local inbox sync and provide field-level helpers for WeChat export readers.
+
+The sync action only receives a receipt. The Hub's chat collector owns file selection,
+archive parsing and ingestion. Decode a file before parsing rows, then clean each
+message field separately so CSV delimiters, JSON escaping and paths are untouched.
+"""
 import argparse
+import codecs
+import html
 import json
+import re
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
+
+
+def decode_export(data: bytes) -> str:
+    """Decode a selected export without mistaking BOM-less GBK for UTF-16."""
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16", errors="replace")
+    try:
+        return data.decode("gb18030")
+    except UnicodeDecodeError:
+        return data.decode("utf-8", errors="replace")
+
+
+_HIDDEN = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f\ufffd\ufeff\u200b-\u200f\u202a-\u202e\u2066-\u2069\ue000-\uf8ff]"
+)
+_ENTITY = re.compile(r"&(?:amp|lt|gt|quot|apos|nbsp|#[0-9]{1,10}|#[xX][0-9a-fA-F]{1,8});")
+_ENVELOPE = re.compile(r"<\s*/?\s*(?:\w+:)?(?:sysmsg|revokemsg|pat|appmsg|msg)\b", re.I)
+_MARKUP = re.compile(r"<[/!?a-zA-Z][^>]*>")
+
+
+def _clean_chars(text: str, title: bool = False) -> str:
+    if title:
+        text = re.sub(r"\s", " ", text)
+    chars = []
+    keep_marks = False
+    for char in _HIDDEN.sub("", text):
+        if unicodedata.category(char) == "Mn":
+            if not keep_marks and not ("\ufe00" <= char <= "\ufe0f"):
+                continue
+        else:
+            keep_marks = char.isalpha() and not unicodedata.name(char, "").startswith("CJK ")
+        chars.append(char)
+    cleaned = "".join(chars)
+    return " ".join(cleaned.split()) if title else cleaned.strip()
+
+
+def sanitize_text(text: str, *, title: bool = False) -> str:
+    """Clean a plain field, including numeric entities that hide control characters."""
+    # html.unescape alone also consumes prefixes of URL parameters such as "&copy=1".
+    return _clean_chars(_ENTITY.sub(lambda m: html.unescape(m[0]), text), title)
+
+
+def clean_message(text: str) -> str:
+    """Return plain message text or whitelisted link fields. Empty means skip the row."""
+    if not _ENVELOPE.search(text):
+        text = sanitize_text(text)
+        if not _ENVELOPE.search(text):
+            return text
+
+    # Reject malformed/system envelopes and declarations instead of exposing raw metadata.
+    text = _HIDDEN.sub("", text.replace("\r\n", "\n").replace("\r", "\n")).strip()
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", text, re.I):
+        return ""
+    # WeChat exports contain both bare '&' in URLs and escaped fields. Preserve the
+    # text until field cleanup so XML text and CDATA get exactly one decoding pass.
+    text = re.sub(r"<!\[CDATA\[.*?\]\]>|&", lambda m: "&amp;" if m[0] == "&" else m[0], text, flags=re.S)
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return ""
+    for node in root.iter():
+        node.tag = node.tag.rsplit("}", 1)[-1].lower()
+        if node.tag in {"sysmsg", "revokemsg", "pat"}:
+            return ""
+    if root.tag not in {"msg", "appmsg"}:
+        return ""
+    card = root.find(".//appmsg")
+    if card is None:
+        card = root
+    fields = []
+    for key in ("title", "des", "url"):
+        field = card.find(key)
+        if field is None:
+            continue
+        value = sanitize_text("".join(field.itertext()), title=key == "title")
+        if value and not _MARKUP.search(value):
+            fields.append(value)
+    return "\n".join(fields)
 
 
 class LocalOnly(urllib.request.HTTPRedirectHandler):
