@@ -1,6 +1,33 @@
-# rawmemory-connector-wechat
+<p align="center">
+  <a href="https://github.com/BENZEMA216/rawmemory-connector-wechat">
+    <img src="assets/rawmemory-connector-wechat-banner.png" alt="WeChat Connector for Raw Memory — Unofficial Independent Community Plugin" width="100%" />
+  </a>
+</p>
 
-> **社区免责声明**：本仓库是独立社区维护的非官方 [Raw Memory](https://github.com/rawmemory/context-instrumentality-project) 连接器插件，与腾讯 / 微信及 Raw Memory 主项目无任何官方关联。本插件严格仅使用 macOS 官方 `ScreenCaptureKit`、`Apple Vision` 与 `Accessibility` 接口在内存中处理用户当前可见内容，**绝不破解本地加密数据库、绝不注入微信进程、绝不落盘任何截图**。
+<h1 align="center">rawmemory-connector-wechat</h1>
+
+<p align="center">
+  <strong>Independent, unofficial macOS WeChat 4.x connector plugin (<code>.rmplugin</code>) for <a href="https://github.com/rawmemory/raw-memory">Raw Memory</a>.</strong><br />
+  基于 macOS 官方 ScreenCaptureKit / Apple Vision 内存级 OCR，与主项目物理隔离、默认 <code>local_only</code>。
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-brightgreen.svg" alt="MIT License" /></a>
+  <a href="https://github.com/BENZEMA216/rawmemory-connector-wechat/releases"><img src="https://img.shields.io/github/v/release/BENZEMA216/rawmemory-connector-wechat?label=release" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/platform-macOS%2014%2B%20Apple%20Silicon-1f2937.svg" alt="macOS 14+" />
+  <img src="https://img.shields.io/badge/status-Unofficial%20Community%20Plugin-f59e0b.svg" alt="Unofficial Community Plugin" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/rawmemory">Raw Memory 组织</a> ·
+  <a href="https://github.com/BENZEMA216/rawmemory-connectors-registry">社区插件目录</a> ·
+  <a href="https://github.com/BENZEMA216/rawmemory-connectors">其它社区连接器</a> ·
+  <a href="https://github.com/BENZEMA216/rawmemory-connector-wechat/releases">Releases 下载</a>
+</p>
+
+---
+
+> **社区免责声明**：本仓库是独立社区维护的非官方 [Raw Memory](https://github.com/rawmemory/raw-memory) 连接器插件，与腾讯 / 微信及 Raw Memory 主项目无任何官方关联。本插件严格仅使用 macOS 官方 `ScreenCaptureKit`、`Apple Vision` 与 `Accessibility` 接口在内存中处理用户当前可见内容，**绝不破解本地加密数据库、绝不注入微信进程、绝不落盘任何截图**。
 
 ## 为什么独立分仓？
 为了与 Raw Memory 主引擎实现彻底的风险与职责隔离：
@@ -56,3 +83,13 @@ CODESIGN_IDENTITY="-" ./scripts/build_plugin.sh
 在 macOS 14+、Xcode 和已准备好的 Raw Memory 开发环境中，使用该环境的 Python 运行 `swift/WeChatConnectorHelper/Tests/verify.py`。验证器编译排除主程序的独立 Swift 探针，给 Apple Vision 输入内存合成图，数据只发送到随机端口的本机测试服务。验证器注入 503、重定向和不完整回执，检查重试、重复画面、滚动、同文消息、历史重导、Agent 可见性和移动镜像撤销。测试服务以临时目录启动 Workbench，无需屏幕、辅助功能或真实账号。
 
 实机验收另行记录 macOS 与客户端版本、起止时间、采样间隔和每个采样时刻可见的测试标记。仅在用户指定的唯一标题纯测试会话进行。关闭通知和其他采集面，逐次验证前台、换会话、最小化、锁屏、恢复、滚动与重播。统计预期、实际、重复、漏收，以及侧栏、草稿和其他会话的意外命中数。确认恢复后的新消息属于新片段。重复导入同一份选定的脱敏历史，核对第二次新增为零。校准报告只保留计数，不留截图和姓名。
+
+---
+
+## 生态边界说明 / Independent Ecosystem Links
+
+| 仓库 | 边界定位 | 说明 |
+| :--- | :---: | :--- |
+| **[BENZEMA216/rawmemory-connector-wechat](https://github.com/BENZEMA216/rawmemory-connector-wechat)** | 非官方独立社区插件 | 独立进程通过本地 `:8765` 总线推送，与 Raw Memory 核心物理隔离 *（当前仓库）* |
+| **[BENZEMA216/rawmemory-connectors-registry](https://github.com/BENZEMA216/rawmemory-connectors-registry)** | 独立社区目录 | 社区插件 `registry.json` 一键订阅目录 |
+| **[rawmemory/raw-memory](https://github.com/rawmemory/raw-memory)** | 官方核心 | Raw Memory 本地记忆引擎与 `Raw Memory.app`（不含任何第三方 IM 代码） |
