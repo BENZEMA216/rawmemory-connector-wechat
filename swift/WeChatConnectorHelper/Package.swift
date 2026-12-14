@@ -20,6 +20,10 @@ let package = Package(
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("Vision"),
             ]
+        ),
+        .testTarget(
+            name: "WeChatConnectorHelperTests",
+            dependencies: ["WeChatConnectorHelper"]
         )
     ]
 )
