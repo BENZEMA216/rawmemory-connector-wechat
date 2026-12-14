@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import WeChatConnectorHelper
 
@@ -170,5 +171,121 @@ final class CaptureTextTests: XCTestCase {
             XCTAssertEqual((event["context"] as? Event)?["session_name"] as? String, "Synthetic Room")
             XCTAssertEqual((event["privacy"] as? Event)?["tier"] as? String, "local_only")
         }
+    }
+
+    private func renderBubbleCanvas(
+        bg: (CGFloat, CGFloat, CGFloat),
+        bubbleFill: (CGFloat, CGFloat, CGFloat),
+        textColor: NSColor,
+        bubbles: [(rect: CGRect, lines: [(text: String, x: CGFloat, y: CGFloat)])]
+    ) -> CGImage {
+        let w = 1200, h = 1000
+        let ctx = CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(red: bg.0, green: bg.1, blue: bg.2, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.setFillColor(red: 0.90, green: 0.90, blue: 0.90, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 320, height: h))
+        ctx.setFillColor(red: 0.65, green: 0.65, blue: 0.65, alpha: 1)
+        ctx.fill(CGRect(x: 320, y: 180, width: w - 320, height: 3))
+        for b in bubbles {
+            ctx.setFillColor(red: bubbleFill.0, green: bubbleFill.1, blue: bubbleFill.2, alpha: 1)
+            ctx.fill(b.rect)
+        }
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        ("Fixture Room" as NSString).draw(at: NSPoint(x: 370, y: 915), withAttributes: [
+            .font: NSFont.systemFont(ofSize: 34, weight: .medium),
+            .foregroundColor: bg.0 < 0.5 ? NSColor.white : NSColor.black,
+        ])
+        for b in bubbles {
+            for ln in b.lines {
+                (ln.text as NSString).draw(at: NSPoint(x: ln.x, y: ln.y), withAttributes: [
+                    .font: NSFont.systemFont(ofSize: 24, weight: .regular),
+                    .foregroundColor: textColor,
+                ])
+            }
+        }
+        return ctx.makeImage()!
+    }
+
+    func testAdjacentGreenAndPeerBubblesDoNotMergeWhileWrappedBubbleMerges() throws {
+        // Two adjacent single-line green bubbles separated by a narrow (~0.025) Light Mode canvas gap
+        // plus one 2-line wrapped green bubble below them.
+        let lightGreenImg = renderBubbleCanvas(
+            bg: (250.0 / 255.0, 250.0 / 255.0, 250.0 / 255.0),
+            bubbleFill: (157.0 / 255.0, 242.0 / 255.0, 159.0 / 255.0),
+            textColor: .black,
+            bubbles: [
+                // Bubble 1 (y 730..774), text y ~738..762
+                (CGRect(x: 740, y: 730, width: 400, height: 44), [("ALPHA ONE", 760, 738)]),
+                // Narrow 12px background gap (718..730); text-to-text gap ~20px (0.020 <= maxGap 0.026!)
+                // Bubble 2 (y 674..718), text y ~682..706
+                (CGRect(x: 740, y: 674, width: 400, height: 44), [("BRAVO TWO", 760, 682)]),
+                // Wrapped single 2-line bubble (y 480..576), solid green between lines
+                (CGRect(x: 740, y: 480, width: 400, height: 96), [("CHARLIE LINE ONE", 760, 536), ("CHARLIE LINE TWO", 760, 496)]),
+            ]
+        )
+        let greenEvents = try XCTUnwrap(ocr.recognizeChat(
+            lightGreenImg, paneLeft: 0.28, inputFloor: 0.20, window: 1, windowTitle: nil, policy: policy
+        )).1
+        let greenTexts = greenEvents.compactMap { ($0["content"] as? [String: String])?["text"] }
+        XCTAssertEqual(greenTexts, ["ALPHA ONE", "BRAVO TWO", "CHARLIE LINE ONE\nCHARLIE LINE TWO"])
+
+        // Two adjacent Light Mode peer white bubbles (#FFFFFF on #FAFAFA) + one 2-line wrapped white bubble
+        let lightPeerImg = renderBubbleCanvas(
+            bg: (250.0 / 255.0, 250.0 / 255.0, 250.0 / 255.0),
+            bubbleFill: (1.0, 1.0, 1.0),
+            textColor: .black,
+            bubbles: [
+                (CGRect(x: 380, y: 730, width: 400, height: 44), [("PEER ONE", 400, 738)]),
+                (CGRect(x: 380, y: 674, width: 400, height: 44), [("PEER TWO", 400, 682)]),
+                (CGRect(x: 380, y: 480, width: 400, height: 96), [("PEER WRAP ONE", 400, 536), ("PEER WRAP TWO", 400, 496)]),
+            ]
+        )
+        let peerEvents = try XCTUnwrap(ocr.recognizeChat(
+            lightPeerImg, paneLeft: 0.28, inputFloor: 0.20, window: 2, windowTitle: nil, policy: policy
+        )).1
+        let peerTexts = peerEvents.compactMap { ($0["content"] as? [String: String])?["text"] }
+        XCTAssertEqual(peerTexts, ["PEER ONE", "PEER TWO", "PEER WRAP ONE\nPEER WRAP TWO"])
+
+        // Dark Mode peer bubbles (#2C2C2C on #191919) + wrapped dark peer bubble
+        let darkPeerImg = renderBubbleCanvas(
+            bg: (25.0 / 255.0, 25.0 / 255.0, 25.0 / 255.0),
+            bubbleFill: (44.0 / 255.0, 44.0 / 255.0, 44.0 / 255.0),
+            textColor: .white,
+            bubbles: [
+                (CGRect(x: 380, y: 730, width: 400, height: 44), [("DARK ONE", 400, 738)]),
+                (CGRect(x: 380, y: 674, width: 400, height: 44), [("DARK TWO", 400, 682)]),
+                (CGRect(x: 380, y: 480, width: 400, height: 96), [("DARK WRAP ONE", 400, 536), ("DARK WRAP TWO", 400, 496)]),
+            ]
+        )
+        // Draw dark-mode readable white header title for darkPeerImg
+        let darkEvents = try XCTUnwrap(ocr.recognizeChat(
+            darkPeerImg, paneLeft: 0.28, inputFloor: 0.20, window: 3, windowTitle: nil, policy: policy
+        )).1
+        let darkTexts = darkEvents.compactMap { ($0["content"] as? [String: String])?["text"] }
+        XCTAssertEqual(darkTexts, ["DARK ONE", "DARK TWO", "DARK WRAP ONE\nDARK WRAP TWO"])
+
+        // Dark Mode green bubbles (#3EB575 on #191919) + wrapped dark green bubble
+        let darkGreenImg = renderBubbleCanvas(
+            bg: (25.0 / 255.0, 25.0 / 255.0, 25.0 / 255.0),
+            bubbleFill: (62.0 / 255.0, 181.0 / 255.0, 117.0 / 255.0),
+            textColor: .black,
+            bubbles: [
+                (CGRect(x: 740, y: 730, width: 400, height: 44), [("DGREEN ONE", 760, 738)]),
+                (CGRect(x: 740, y: 674, width: 400, height: 44), [("DGREEN TWO", 760, 682)]),
+                (CGRect(x: 740, y: 480, width: 400, height: 96), [("DGREEN WRAP ONE", 760, 536), ("DGREEN WRAP TWO", 760, 496)]),
+            ]
+        )
+        let darkGreenEvents = try XCTUnwrap(ocr.recognizeChat(
+            darkGreenImg, paneLeft: 0.28, inputFloor: 0.20, window: 4, windowTitle: nil, policy: policy
+        )).1
+        let darkGreenTexts = darkGreenEvents.compactMap { ($0["content"] as? [String: String])?["text"] }
+        XCTAssertEqual(darkGreenTexts, ["DGREEN ONE", "DGREEN TWO", "DGREEN WRAP ONE\nDGREEN WRAP TWO"])
     }
 }

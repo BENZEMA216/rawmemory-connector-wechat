@@ -272,6 +272,8 @@ final class EngineManager: @unchecked Sendable {
         )
         s = s.replacingOccurrences(of: #"[\u200B\uFEFF]"#, with: "", options: .regularExpression)
         s = s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        s = s.replacingOccurrences(of: #"([\p{Han}])\s+([A-Za-z0-9])"#, with: "$1$2", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"([A-Za-z0-9])\s+([\p{Han}])"#, with: "$1$2", options: .regularExpression)
         return s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 

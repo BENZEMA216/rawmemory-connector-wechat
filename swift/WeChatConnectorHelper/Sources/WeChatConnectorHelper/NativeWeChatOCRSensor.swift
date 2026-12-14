@@ -298,9 +298,9 @@ final class NativeWeChatOCRSensor {
         else { return nil }
         // Vision uses bottom-left coordinates. Discard sidebar and draft input before recognizing chat text.
         let area = CGRect(x: paneLeft, y: inputFloor, width: 1 - paneLeft, height: 0.875 - inputFloor)
-        let obs = try runVisionOCR(on: image, probeGreen: true, region: area)
+        let (obs, rgba) = try runVisionOCRWithBuffer(on: image, probeGreen: true, region: area)
         return buildEvents(observations: obs, paneLeft: paneLeft, overrideTitle: rawTitle, policy: policy,
-                           window: window, inputFloor: inputFloor)
+                           window: window, inputFloor: inputFloor, rgba: rgba)
     }
 
     private func estimatePaneLeft(width: Int, hasSidebar: Bool) -> Double {
@@ -429,12 +429,13 @@ final class NativeWeChatOCRSensor {
         }
     }
 
-    private struct RGBABuffer {
+    struct RGBABuffer {
         let width: Int
         let height: Int
         let bytes: [UInt8]
+        let area: CGRect
 
-        init?(cgImage: CGImage) {
+        init?(cgImage: CGImage, area: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)) {
             let w = cgImage.width
             let h = cgImage.height
             guard w > 0 && h > 0 else { return nil }
@@ -449,6 +450,12 @@ final class NativeWeChatOCRSensor {
             self.width = w
             self.height = h
             self.bytes = buf
+            self.area = area
+        }
+
+        @inline(__always)
+        private static func isGreenPixel(r: Int, g: Int, b: Int) -> Bool {
+            g >= 115 && (g - r) >= 24 && (g - b) >= 18
         }
 
         func isGreenBubble(bbox: CGRect) -> Bool {
@@ -470,15 +477,146 @@ final class NativeWeChatOCRSensor {
                 guard px >= 0 && px < width && py >= 0 && py < height else { continue }
                 let idx = (py * width + px) * 4
                 let r = Int(bytes[idx]), g = Int(bytes[idx + 1]), b = Int(bytes[idx + 2])
-                if g >= 115 && (g - r) >= 24 && (g - b) >= 18 {
+                if Self.isGreenPixel(r: r, g: g, b: b) {
                     hits += 1
                 }
             }
             return hits >= 2
         }
+
+        private func peerBubbleFillLuma(bbox: CGRect) -> Int? {
+            guard area.width > 0, area.height > 0 else { return nil }
+            let localMinX = (bbox.minX - area.minX) / area.width
+            let localMaxX = (bbox.maxX - area.minX) / area.width
+            let localMinY = (bbox.minY - area.minY) / area.height
+            let localMaxY = (bbox.maxY - area.minY) / area.height
+            let leftPx = Int(localMinX * Double(width))
+            let rightPx = Int(localMaxX * Double(width))
+            let topPx = Int((1.0 - localMaxY) * Double(height))
+            let botPx = Int((1.0 - localMinY) * Double(height))
+            let midX = (leftPx + rightPx) / 2
+            let midY = (topPx + botPx) / 2
+            let padX = max(3, min(8, width / 180))
+            let padY = max(2, min(6, height / 200))
+            let probes = [
+                (leftPx - padX, midY), (rightPx + padX, midY),
+                (midX, topPx - padY), (midX, botPx + padY),
+                (leftPx + 2, topPx - padY), (rightPx - 2, botPx + padY),
+            ]
+            var lumas: [Int] = []
+            for (px, py) in probes {
+                guard px >= 0 && px < width && py >= 0 && py < height else { continue }
+                let idx = (py * width + px) * 4
+                let r = Int(bytes[idx]), g = Int(bytes[idx + 1]), b = Int(bytes[idx + 2])
+                if max(r, max(g, b)) - min(r, min(g, b)) <= 14 {
+                    lumas.append((r + g + b) / 3)
+                }
+            }
+            guard !lumas.isEmpty else { return nil }
+            lumas.sort()
+            return lumas[lumas.count / 2]
+        }
+
+        /// Check whether chat-canvas background separates two consecutive same-side OCR lines into distinct bubbles.
+        /// Coordinates are in full-image Vision bottom-left normalized space.
+        func hasBubbleGap(prevBox: CGRect, nextBox: CGRect, isGreen: Bool) -> Bool {
+            guard area.width > 0, area.height > 0 else { return false }
+            let overlapLo = max(prevBox.minX, nextBox.minX)
+            let overlapHi = min(prevBox.maxX, nextBox.maxX)
+            // When indented code/JSON inside a single bubble produces disjoint X spans, probe nextBox's span
+            // (a genuine inter-bubble gap still runs continuously across the chat background).
+            let xLo = overlapHi > overlapLo ? overlapLo : nextBox.minX
+            let xHi = overlapHi > overlapLo ? overlapHi : nextBox.maxX
+            guard xHi > xLo else { return true }
+
+            let localYTop = (prevBox.minY - area.minY) / area.height
+            let localYBot = (nextBox.maxY - area.minY) / area.height
+            let rawStart = max(0, min(height - 1, Int((1.0 - localYTop) * Double(height))))
+            let rawEnd = max(0, min(height - 1, Int((1.0 - localYBot) * Double(height))))
+            let pyStart = rawEnd - rawStart >= 5 ? rawStart + 1 : rawStart
+            let pyEnd = rawEnd - rawStart >= 5 ? rawEnd - 1 : rawEnd
+            let minBgRows = max(3, height / 250)
+            guard pyEnd - pyStart + 1 >= minBgRows else { return false }
+
+            let localXLo = (xLo - area.minX) / area.width
+            let localXHi = (xHi - area.minX) / area.width
+            let pxLo = max(0, min(width - 1, Int(localXLo * Double(width))))
+            let pxHi = max(0, min(width - 1, Int(localXHi * Double(width))))
+            guard pxHi > pxLo else { return false }
+
+            let sampleCount = 7
+            let span = pxHi - pxLo
+            let inset = min(4, span / 8)
+            let colStart = pxLo + inset
+            let colEnd = max(colStart, pxHi - inset)
+            let cols: [Int] = (0..<sampleCount).map { i in
+                colStart + (colEnd - colStart) * i / max(1, sampleCount - 1)
+            }
+
+            if isGreen {
+                var consecutiveBgRows = 0
+                for py in pyStart...pyEnd {
+                    var greenHits = 0
+                    for px in cols {
+                        let idx = (py * width + px) * 4
+                        let r = Int(bytes[idx]), g = Int(bytes[idx + 1]), b = Int(bytes[idx + 2])
+                        if Self.isGreenPixel(r: r, g: g, b: b) {
+                            greenHits += 1
+                        }
+                    }
+                    if greenHits <= 1 {
+                        consecutiveBgRows += 1
+                        if consecutiveBgRows >= minBgRows { return true }
+                    } else {
+                        consecutiveBgRows = 0
+                    }
+                }
+                return false
+            }
+
+            guard let fillLuma = peerBubbleFillLuma(bbox: prevBox) else { return false }
+            let isLightBubble = fillLuma >= 252
+            let isDarkBubble = fillLuma >= 34 && fillLuma <= 95
+            guard isLightBubble || isDarkBubble else { return false }
+
+            var consecutiveBgRows = 0
+            for py in pyStart...pyEnd {
+                var bgHits = 0
+                for px in cols {
+                    let idx = (py * width + px) * 4
+                    let r = Int(bytes[idx]), g = Int(bytes[idx + 1]), b = Int(bytes[idx + 2])
+                    let luma = (r + g + b) / 3
+                    let chroma = max(r, max(g, b)) - min(r, min(g, b))
+                    if isLightBubble {
+                        if (chroma <= 14 && luma >= 180 && luma <= fillLuma - 4)
+                            || (chroma > 18 && luma >= 100)
+                        {
+                            bgHits += 1
+                        }
+                    } else {
+                        if (chroma <= 14 && luma <= fillLuma - 6)
+                            || (chroma > 18 && luma <= 120)
+                        {
+                            bgHits += 1
+                        }
+                    }
+                }
+                if bgHits >= sampleCount - 1 {
+                    consecutiveBgRows += 1
+                    if consecutiveBgRows >= minBgRows { return true }
+                } else {
+                    consecutiveBgRows = 0
+                }
+            }
+            return false
+        }
     }
 
     private func runVisionOCR(on cgImage: CGImage, probeGreen: Bool, region: CGRect? = nil) throws -> [ObsItem] {
+        try runVisionOCRWithBuffer(on: cgImage, probeGreen: probeGreen, region: region).0
+    }
+
+    private func runVisionOCRWithBuffer(on cgImage: CGImage, probeGreen: Bool, region: CGRect? = nil) throws -> ([ObsItem], RGBABuffer?) {
         // Crop explicitly so recognition and pixel probes share a well-defined transform across Vision revisions.
         let source: CGImage
         let area: CGRect
@@ -488,14 +626,14 @@ final class NativeWeChatOCRSensor {
                               width: floor(region.maxX * w) - ceil(region.minX * w),
                               height: floor((1 - region.minY) * h) - ceil((1 - region.maxY) * h))
             guard !rect.isEmpty, rect.minX >= 0, rect.minY >= 0, rect.maxX <= w, rect.maxY <= h,
-                  let crop = cgImage.cropping(to: rect) else { return [] }
+                  let crop = cgImage.cropping(to: rect) else { return ([], nil) }
             source = crop
             area = CGRect(x: rect.minX / w, y: 1 - rect.maxY / h, width: rect.width / w, height: rect.height / h)
         } else {
             source = cgImage
             area = CGRect(x: 0, y: 0, width: 1, height: 1)
         }
-        let rgba = probeGreen ? RGBABuffer(cgImage: source) : nil
+        let rgba = probeGreen ? RGBABuffer(cgImage: source, area: area) : nil
         var out: [ObsItem] = []
         var errOut: Error?
         let req = VNRecognizeTextRequest { r, e in
@@ -525,7 +663,7 @@ final class NativeWeChatOCRSensor {
         let handler = VNImageRequestHandler(cgImage: source, options: [:])
         try handler.perform([req])
         if let e = errOut { throw e }
-        return out
+        return (out, rgba)
     }
 
     /// Detect raw top-left header label without chat-title filtering (used to recognize 订阅号消息 / 收藏 views inside main window).
@@ -595,7 +733,8 @@ final class NativeWeChatOCRSensor {
         overrideTitle: String?,
         policy: ChatAmbientPolicy,
         window: UInt32,
-        inputFloor: Double = 0.20
+        inputFloor: Double = 0.20,
+        rgba: RGBABuffer? = nil
     ) -> (String, [[String: Any]])? {
         let paneWidth = max(0.2, 1.0 - paneLeft)
         var headerObs: [ObsItem] = []
@@ -649,6 +788,7 @@ final class NativeWeChatOCRSensor {
             var senderLabel: String?
             var lines: [String]
             var yBottom: Double
+            var lastBox: CGRect
             var isGreen: Bool
             var maxRelWidth: Double
         }
@@ -686,11 +826,14 @@ final class NativeWeChatOCRSensor {
             }
             let yTop = ln.y + ln.h
             let maxGap = max(0.026, ln.h * 1.65)
+            let lineBox = CGRect(x: ln.x, y: ln.y, width: ln.w, height: ln.h)
             if var prev = bubbles.last, prev.side == side, prev.isGreen == ln.isGreen,
-               pendingSender == nil, (prev.yBottom - yTop) >= 0.0, (prev.yBottom - yTop) <= maxGap
+               pendingSender == nil, (prev.yBottom - yTop) >= 0.0, (prev.yBottom - yTop) <= maxGap,
+               !(rgba?.hasBubbleGap(prevBox: prev.lastBox, nextBox: lineBox, isGreen: ln.isGreen) ?? false)
             {
                 prev.lines.append(txt)
                 prev.yBottom = min(prev.yBottom, ln.y)
+                prev.lastBox = lineBox
                 prev.maxRelWidth = max(prev.maxRelWidth, relWidth)
                 bubbles[bubbles.count - 1] = prev
             } else {
@@ -699,15 +842,17 @@ final class NativeWeChatOCRSensor {
                     if (p.1 - yTop) <= 0.05 {
                         senderLbl = p.0
                     } else {
-                        bubbles.append(Bubble(side: "peer", senderLabel: nil, lines: [p.0], yBottom: p.1, isGreen: false, maxRelWidth: 0.25))
+                        let pBox = CGRect(x: paneLeft, y: p.1, width: paneWidth * 0.25, height: 0.02)
+                        bubbles.append(Bubble(side: "peer", senderLabel: nil, lines: [p.0], yBottom: p.1, lastBox: pBox, isGreen: false, maxRelWidth: 0.25))
                     }
                     pendingSender = nil
                 }
-                bubbles.append(Bubble(side: side, senderLabel: senderLbl, lines: [txt], yBottom: ln.y, isGreen: ln.isGreen, maxRelWidth: relWidth))
+                bubbles.append(Bubble(side: side, senderLabel: senderLbl, lines: [txt], yBottom: ln.y, lastBox: lineBox, isGreen: ln.isGreen, maxRelWidth: relWidth))
             }
         }
         if let p = pendingSender {
-            bubbles.append(Bubble(side: "peer", senderLabel: nil, lines: [p.0], yBottom: p.1, isGreen: false, maxRelWidth: 0.25))
+            let pBox = CGRect(x: paneLeft, y: p.1, width: paneWidth * 0.25, height: 0.02)
+            bubbles.append(Bubble(side: "peer", senderLabel: nil, lines: [p.0], yBottom: p.1, lastBox: pBox, isGreen: false, maxRelWidth: 0.25))
         }
 
         // Chat-pane sanity guard: skip obvious full-width non-chat pages (articles/settings) with 0 green bubbles & 0 time dividers

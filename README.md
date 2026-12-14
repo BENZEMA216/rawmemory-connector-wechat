@@ -46,7 +46,7 @@
 - **收藏 / 订阅号消息** + 可选 **视频号文案 / 微信小程序**
 - **离线导出导入**：支持粘贴合并转发、WeFlow / Arkme / JSONL / CSV / TXT / ZIP
 
-## 0.4.2 候选版的采样范围
+## 0.4.3 采样范围
 
 首次启用实时聊天前，先填写「指定收录的会话标题」。新配置默认关闭全会话、全通知和文章自动共享。既有配置中的明确选择会保留。只想收录指定聊天时，还应分别关闭朋友圈、内置浏览器、收藏、通知等独立开关。启用全收录后，未获单独授权的会话仍只存本机。排除列表优先。
 
@@ -79,7 +79,7 @@ CODESIGN_IDENTITY="-" ./scripts/build_plugin.sh
 ```
 
 构建完成后将在 `dist/` 产出：
-- `rawmemory-connector-wechat-v0.4.2.rmplugin`（本地构建产物，发布前需校验）
+- `rawmemory-connector-wechat-v0.4.3.rmplugin`（本地构建产物，发布前需校验）
 - `registry-entry.json`（含 SHA-256，可直接提交 PR 到社区目录仓库的 `registry.json`）
 
 ## 验证

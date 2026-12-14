@@ -49,4 +49,24 @@ final class WeChatTextTests: XCTestCase {
         XCTAssertTrue(OCRQuality.accepts("1\n2\n3"))
         XCTAssertTrue(OCRQuality.accepts("1\n2\n3\nab\ncd"))
     }
+
+    func testDedupNormalizesCJKASCIIBoundarySpacingOnly() {
+        let a = EngineManager.normalizeMessageForDedup("MSG-01 合成文本校验 2026")
+        let b = EngineManager.normalizeMessageForDedup("MSG-01合成文本校验2026")
+        let c = EngineManager.normalizeMessageForDedup("MSG-01 合成文本校验2026")
+        XCTAssertEqual(a, b)
+        XCTAssertEqual(b, c)
+        XCTAssertEqual(
+            EngineManager.normalizeMessageForDedup("API 返回 200"),
+            EngineManager.normalizeMessageForDedup("API返回200")
+        )
+        XCTAssertNotEqual(
+            EngineManager.normalizeMessageForDedup("foo bar"),
+            EngineManager.normalizeMessageForDedup("foobar")
+        )
+        XCTAssertNotEqual(
+            EngineManager.normalizeMessageForDedup("return x + 2"),
+            EngineManager.normalizeMessageForDedup("return x+2")
+        )
+    }
 }
