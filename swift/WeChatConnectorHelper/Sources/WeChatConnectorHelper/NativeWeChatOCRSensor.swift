@@ -521,9 +521,12 @@ final class NativeWeChatOCRSensor {
         /// Coordinates are in full-image Vision bottom-left normalized space.
         func hasBubbleGap(prevBox: CGRect, nextBox: CGRect, isGreen: Bool) -> Bool {
             guard area.width > 0, area.height > 0 else { return false }
-            let xLo = max(prevBox.minX, nextBox.minX)
-            let xHi = min(prevBox.maxX, nextBox.maxX)
-            // Wrapped lines in a single chat bubble share a horizontal span; disjoint spans are separate bubbles.
+            let overlapLo = max(prevBox.minX, nextBox.minX)
+            let overlapHi = min(prevBox.maxX, nextBox.maxX)
+            // When indented code/JSON inside a single bubble produces disjoint X spans, probe nextBox's span
+            // (a genuine inter-bubble gap still runs continuously across the chat background).
+            let xLo = overlapHi > overlapLo ? overlapLo : nextBox.minX
+            let xHi = overlapHi > overlapLo ? overlapHi : nextBox.maxX
             guard xHi > xLo else { return true }
 
             let localYTop = (prevBox.minY - area.minY) / area.height
