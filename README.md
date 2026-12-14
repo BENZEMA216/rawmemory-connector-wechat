@@ -79,7 +79,7 @@ CODESIGN_IDENTITY="-" ./scripts/build_plugin.sh
 ```
 
 构建完成后将在 `dist/` 产出：
-- `rawmemory-connector-wechat-v0.4.2.rmplugin`（本地构建产物，发布前需校验）
+- `rawmemory-connector-wechat-v0.4.3.rmplugin`（本地构建产物，发布前需校验）
 - `registry-entry.json`（含 SHA-256，可直接提交 PR 到社区目录仓库的 `registry.json`）
 
 ## 验证
