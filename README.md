@@ -1,6 +1,10 @@
 <p align="center">
   <a href="https://github.com/BENZEMA216/rawmemory-connector-wechat">
-    <img src="assets/rawmemory-connector-wechat-banner.png" alt="WeChat Connector for Raw Memory — Unofficial Independent Community Plugin" width="100%" />
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/rawmemory-connector-wechat-banner-dark.png" />
+      <source media="(prefers-color-scheme: light)" srcset="assets/rawmemory-connector-wechat-banner-light.png" />
+      <img src="assets/rawmemory-connector-wechat-banner.png" alt="WeChat Connector for Raw Memory — Unofficial Independent Community Plugin" width="100%" />
+    </picture>
   </a>
 </p>
 
