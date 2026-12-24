@@ -22,8 +22,8 @@ xcrun strip -S "$HELPER"
 RPATHS="$(xcrun otool -l "$HELPER" | sed -n 's/^[[:space:]]*path \(.*\) (offset [0-9][0-9]*)$/\1/p')"
 while IFS= read -r entry; do
   case "$entry" in
-    ""|/usr/lib/swift|@executable_path/*|@loader_path/*) ;;
-    */usr/lib/swift*/macosx) xcrun install_name_tool -delete_rpath "$entry" "$HELPER" ;;
+    ""|/usr/lib/swift|@executable_path|@loader_path|@executable_path/*|@loader_path/*) ;;
+    */usr/lib/swift*/macosx|*/Library/Developer/Frameworks) xcrun install_name_tool -delete_rpath "$entry" "$HELPER" ;;
     *) echo "Unexpected runtime search path in helper" >&2; exit 1 ;;
   esac
 done <<< "$RPATHS"
