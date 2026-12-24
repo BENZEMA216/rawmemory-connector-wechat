@@ -383,16 +383,16 @@ final class NativeWeChatOCRSensor {
 
             let built: (String, [[String: Any]])?
             if surface == .chat {
-                let header = try detectRawHeaderLabel(cgImage: image, paneLeft: paneLeft)
-                if let header, genericTitle, ["订阅号消息", "收藏", "收藏详情"].contains(header) {
+                guard let header = try readChatHeader(image, paneLeft: paneLeft) else { return }
+                if genericTitle, ["订阅号消息", "收藏", "收藏详情"].contains(header.label) {
                     guard policy.captureFavoritesEnabled else { return }
                     stateLock.withLock { continuity.interrupt() }
                     let obs = try runVisionOCR(on: image, probeGreen: false)
                     built = buildSurfaceSnapshotEvents(observations: obs, surface: .favorites,
-                                                       windowTitle: header, paneLeft: paneLeft, policy: policy)
+                                                       windowTitle: header.label, paneLeft: paneLeft, policy: policy)
                 } else {
                     built = try recognizeChat(image, paneLeft: paneLeft, inputFloor: floor, window: window,
-                                              windowTitle: genericTitle ? nil : winTitle, policy: policy)
+                                              windowTitle: genericTitle ? nil : winTitle, policy: policy, header: header)
                 }
             } else {
                 stateLock.withLock { continuity.interrupt() }
@@ -429,10 +429,14 @@ final class NativeWeChatOCRSensor {
     }
 
     func recognizeChat(_ image: CGImage, paneLeft: Double, inputFloor: Double, window: UInt32,
-                       windowTitle: String?, policy: ChatAmbientPolicy) throws -> (String, [[String: Any]])? {
+                       windowTitle: String?, policy: ChatAmbientPolicy,
+                       header: ChatHeader? = nil) throws -> (String, [[String: Any]])? {
         guard policy.ambientOcrEnabled, !isPaused(),
-              let rawTitle = try detectHeaderTitle(cgImage: image, paneLeft: paneLeft)
-        else { return nil }
+              let header = try header ?? readChatHeader(image, paneLeft: paneLeft),
+              header.bodyTop > inputFloor else { return nil }
+        let rawTitle = header.label
+        guard !Self.chromeExact.contains(rawTitle),
+              ChatAmbientPolicy.isPlausibleChatTitle(rawTitle) else { return nil }
         let title = WeChatText.singleLine(WeChatText.sanitize(rawTitle, as: .ocrTitle))
         guard windowTitle.map({ ChatAmbientPolicy.canonicalSessionKey(for: WeChatText.sanitize($0, as: .title)) ==
                   ChatAmbientPolicy.canonicalSessionKey(for: title) }) ?? true,
@@ -440,10 +444,10 @@ final class NativeWeChatOCRSensor {
               policy.isTitleAllowedForOCR(title, sid: resolved.sid)
         else { return nil }
         // Vision uses bottom-left coordinates. Discard sidebar and draft input before recognizing chat text.
-        let area = CGRect(x: paneLeft, y: inputFloor, width: 1 - paneLeft, height: 0.875 - inputFloor)
+        let area = CGRect(x: paneLeft, y: inputFloor, width: 1 - paneLeft, height: header.bodyTop - inputFloor)
         let (obs, rgba) = try runVisionOCRWithBuffer(on: image, probeGreen: true, region: area)
         return buildEvents(observations: obs, paneLeft: paneLeft, overrideTitle: rawTitle, policy: policy,
-                           window: window, inputFloor: inputFloor, rgba: rgba)
+                           window: window, inputFloor: inputFloor, headerBottom: header.bodyTop, rgba: rgba)
     }
 
     private func estimatePaneLeft(width: Int, hasSidebar: Bool) -> Double {
@@ -809,65 +813,75 @@ final class NativeWeChatOCRSensor {
         return (out, rgba)
     }
 
-    /// Detect raw top-left header label without chat-title filtering (used to recognize 订阅号消息 / 收藏 views inside main window).
-    private func detectRawHeaderLabel(cgImage: CGImage, paneLeft: Double) throws -> String? {
-        let paneW = max(0.2, 1.0 - paneLeft)
-        let rect = CGRect(
-            x: Int(Double(cgImage.width) * paneLeft),
-            y: 0,
-            width: max(1, Int(Double(cgImage.width) * paneW * 0.65)),
-            height: max(1, Int(Double(cgImage.height) * 0.125))
-        )
-        guard let cropped = cgImage.cropping(to: rect) else { return nil }
-        let obs = try runVisionOCR(on: cropped, probeGreen: false)
-            .filter { $0.x <= 0.35 }
-            .compactMap { $0.cleaned(header: true) }
-            .sorted { ($0.x, -$0.y) < ($1.x, -$1.y) }
-        return obs.first?.text
+    struct ChatHeader {
+        let label: String
+        /// Bottom-left Vision coordinates, excluding the divider.
+        let bodyTop: Double
     }
 
-    /// Extract the chat/group title strictly from the top-left of the right chat pane (excludes top-right toolbar icons).
-    private func detectHeaderTitle(cgImage: CGImage, paneLeft: Double) throws -> String? {
-        let paneW = max(0.2, 1.0 - paneLeft)
-        // Crop ONLY the left 72% of the chat header bar so top-right pin/split/more icons NEVER enter OCR!
-        let rect = CGRect(
-            x: Int(Double(cgImage.width) * paneLeft),
-            y: 0,
-            width: max(1, Int(Double(cgImage.width) * paneW * 0.72)),
-            height: max(1, Int(Double(cgImage.height) * 0.125))
-        )
-        guard let cropped = cgImage.cropping(to: rect) else { return nil }
-        let obs = try runVisionOCR(on: cropped, probeGreen: false)
-        return Self.selectLeftHeaderTitle(from: obs, paneLeft: 0.0, paneWidth: 1.0, maxStartRelX: 0.30)
-    }
-
-    private static func selectLeftHeaderTitle(
-        from observations: [ObsItem],
-        paneLeft: Double,
-        paneWidth: Double,
-        maxStartRelX: Double
-    ) -> String? {
-        // Group before filtering: losing a noisy suffix could turn a different chat into an allowed title.
-        let candidates = observations.filter { ($0.x - paneLeft) / paneWidth <= 0.72 && !Self.chromeExact.contains($0.text) }
-            .sorted { ($0.x, -$0.y) < ($1.x, -$1.y) }
-        var groups: [[ObsItem]] = []
-        for item in candidates {
-            if let prev = groups.last?.last, abs(prev.y - item.y) <= 0.12,
-               item.x - (prev.x + prev.w) <= 0.06 * paneWidth {
-                groups[groups.count - 1].append(item)
-            } else {
-                groups.append([item])
+    /// The capture is always requested at 2x. The title stays the same height in points even when
+    /// a window is stretched across the display. A missing divider leaves an untrusted gap.
+    private func headerBounds(_ image: CGImage, paneLeft: Double) -> (titleEnd: Int, bodyStart: Int) {
+        let fallback = (100, 136)
+        let width = 160, height = 150
+        guard image.height >= 320, image.width >= 320,
+              let strip = image.cropping(to: CGRect(x: 0, y: 0, width: image.width, height: height)),
+              let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                  bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                  bitmapInfo: CGImageAlphaInfo.none.rawValue),
+              let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return fallback }
+        ctx.interpolationQuality = .medium
+        ctx.draw(strip, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let start = max(0, Int((paneLeft + 0.03) * Double(width))), end = width - 4
+        guard end - start >= 16 else { return fallback }
+        // A full-width change in luminance can be a faint line in dark mode or a solid bar.
+        // Compare three pixels apart across the pane to ignore shorter text and icon edges.
+        for row in 84...140 {
+            var hits = 0
+            for col in start..<end {
+                let offset = row * width + col
+                if abs(Int(pixels[offset]) - Int(pixels[offset - 3 * width])) >= 5 { hits += 1 }
+            }
+            if hits * 10 >= (end - start) * 9 {
+                return (min(112, row), row + 4)
             }
         }
+        return fallback
+    }
 
-        for group in groups {
-            guard let first = group.first, (first.x - paneLeft) / paneWidth <= maxStartRelX else { continue }
-            let fragments = group.compactMap { $0.cleaned(header: true)?.text }
-            guard fragments.count == group.count,
-                  ChatAmbientPolicy.isPlausibleChatTitle(fragments.joined(separator: " ")) else { continue }
-            return group.map(\.text).joined(separator: " ")
+    /// Use one title observation for both surface classification and session routing.
+    private func readChatHeader(_ image: CGImage, paneLeft: Double) throws -> ChatHeader? {
+        let bounds = headerBounds(image, paneLeft: paneLeft)
+        let rect = CGRect(x: ceil(Double(image.width) * paneLeft), y: 0,
+                          width: floor(Double(image.width) * (1 - paneLeft) * 0.72),
+                          height: CGFloat(bounds.titleEnd))
+        guard let cropped = image.cropping(to: rect) else { return nil }
+        let obs = try runVisionOCR(on: cropped, probeGreen: false)
+        guard let label = Self.leftHeaderGroup(from: obs, paneLeft: 0, paneWidth: 1,
+                                               maxStartRelX: 0.30) else { return nil }
+        return ChatHeader(label: label, bodyTop: 1 - Double(bounds.bodyStart) / Double(image.height))
+    }
+
+    /// Never fall through to a lower row after rejecting a title or one of its suffixes.
+    private static func leftHeaderGroup(
+        from observations: [ObsItem], paneLeft: Double, paneWidth: Double, maxStartRelX: Double
+    ) -> String? {
+        let candidates = observations.filter { ($0.x - paneLeft) / paneWidth <= 0.72 }
+        func middle(_ item: ObsItem) -> Double { item.y + 0.5 * item.h }
+        guard let top = candidates.max(by: { middle($0) < middle($1) }) else { return nil }
+        let row = candidates.filter {
+            let tolerance = min(0.12, max(0.015, 0.75 * max($0.h, top.h)))
+            return middle(top) - middle($0) <= tolerance
+        }.sorted { $0.x < $1.x }
+        guard let first = row.first, (first.x - paneLeft) / paneWidth <= maxStartRelX else { return nil }
+        var right = first.x, fragments: [String] = []
+        for item in row {
+            if item.x - right > 0.06 * paneWidth { break }
+            guard item.cleaned(header: true) != nil else { return nil }
+            fragments.append(item.text)
+            right = max(right, item.x + item.w)
         }
-        return nil
+        return fragments.joined(separator: " ")
     }
 
     func buildEvents(
@@ -877,6 +891,7 @@ final class NativeWeChatOCRSensor {
         policy: ChatAmbientPolicy,
         window: UInt32,
         inputFloor: Double = 0.20,
+        headerBottom: Double = 0.875,
         rgba: RGBABuffer? = nil
     ) -> (String, [[String: Any]])? {
         let paneWidth = max(0.2, 1.0 - paneLeft)
@@ -885,18 +900,19 @@ final class NativeWeChatOCRSensor {
         for raw in observations {
             if raw.x < paneLeft || raw.x + raw.w > 1 { continue }
             if raw.y < inputFloor { continue }
-            if raw.y >= 0.875 {
+            if raw.y >= headerBottom {
                 headerObs.append(raw)
-            } else if raw.y + raw.h <= 0.875, let cleaned = raw.cleaned() {
+            } else if raw.y + raw.h <= headerBottom, let cleaned = raw.cleaned() {
                 chatObs.append(cleaned)
             }
         }
 
-        let selected = overrideTitle ?? Self.selectLeftHeaderTitle(
+        let selected = overrideTitle ?? Self.leftHeaderGroup(
             from: headerObs, paneLeft: paneLeft, paneWidth: paneWidth, maxStartRelX: 0.24
         )
         // NEVER fall back to "微信当前窗口" — skip non-chat / blank frames cleanly!
-        guard !isPaused(), let selected else { return nil }
+        guard !isPaused(), let selected, !Self.chromeExact.contains(selected),
+              ChatAmbientPolicy.isPlausibleChatTitle(selected) else { return nil }
         let rawTitle = WeChatText.sanitize(selected, as: .ocrTitle)
         guard let resolved = policy.resolveSession(for: rawTitle, knownSessions: engine.snapshotKnownSessions()),
               policy.isTitleAllowedForOCR(rawTitle, sid: resolved.sid) else { return nil }
