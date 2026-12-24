@@ -118,3 +118,236 @@ enum OCRQuality {
         return syntax.contains { text.range(of: $0, options: .regularExpression) != nil }
     }
 }
+
+/// Deterministic context extractors for WeChat recall notices, quoted replies, attachment metadata, and commitment cues.
+enum WeChatRichContext {
+    struct RecallInfo: Equatable {
+        let actor: String
+    }
+
+    struct QuotedReply: Equatable {
+        let sender: String
+        let preview: String
+        let previewHash: String
+    }
+
+    struct AttachmentMeta: Equatable {
+        let name: String
+        let ext: String
+        let mediaType: String
+        let sizeText: String?
+
+        func toDict() -> [String: Any] {
+            var d: [String: Any] = [
+                "name": name,
+                "ext": ext,
+                "media_type": mediaType,
+            ]
+            if let sizeText, !sizeText.isEmpty { d["size_text"] = sizeText }
+            return d
+        }
+    }
+
+    private static let fileExtSet: Set<String> = [
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "txt", "md", "json", "xml",
+        "zip", "tar", "gz", "7z", "rar", "png", "jpg", "jpeg", "webp", "heic", "gif", "svg",
+        "mp3", "m4a", "wav", "mp4", "mov", "key", "pages", "numbers", "sketch", "fig", "dmg",
+    ]
+
+    static func parseRecallNotice(_ raw: String) -> RecallInfo? {
+        let clean = WeChatText.singleLine(WeChatText.sanitize(raw, as: .title))
+            .replacingOccurrences(of: #"\s*(?:重新编辑|Re-edit)$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.count <= 80 else { return nil }
+        if clean == "你撤回了一条消息" || clean.caseInsensitiveCompare("You recalled a message") == .orderedSame {
+            return RecallInfo(actor: "self")
+        }
+        let zhSuffix = "撤回了一条消息"
+        if clean.hasSuffix(zhSuffix) {
+            let prefix = clean.dropLast(zhSuffix.count)
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'“”「」")))
+            if !prefix.isEmpty && prefix.count <= 40 {
+                return RecallInfo(actor: prefix == "你" ? "self" : String(prefix))
+            }
+        }
+        let enSuffix = " recalled a message"
+        if clean.lowercased().hasSuffix(enSuffix) {
+            let prefix = clean.dropLast(enSuffix.count)
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'“”")))
+            if !prefix.isEmpty && prefix.count <= 40 {
+                return RecallInfo(actor: prefix.caseInsensitiveCompare("you") == .orderedSame ? "self" : String(prefix))
+            }
+        }
+        return nil
+    }
+
+    /// Detect quoted reply blocks inside a bubble or multiline message without altering plain messages.
+    static func parseQuotedReply(_ body: String) -> QuotedReply? {
+        let lines = body.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard lines.count >= 2 else { return nil }
+
+        // Form 1: Bracketed or explicit quote line followed by reply body ("「Alice：周三前给方案」\n好的")
+        if let first = lines.first {
+            let stripped: String?
+            if (first.hasPrefix("「") && first.hasSuffix("」")) || (first.hasPrefix("『") && first.hasSuffix("』")) {
+                stripped = String(first.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+            } else if first.hasPrefix("引用 ") || first.hasPrefix("引用:") || first.hasPrefix("引用：") {
+                stripped = first.replacingOccurrences(of: #"^引用[:：\s]+"#, with: "", options: .regularExpression)
+            } else if first.hasPrefix("回复 ") || first.hasPrefix("回复:") || first.hasPrefix("回复：") {
+                stripped = first.replacingOccurrences(of: #"^回复[:：\s]+"#, with: "", options: .regularExpression)
+            } else {
+                stripped = nil
+            }
+            if let q = stripped, let parsed = splitQuoteSenderAndPreview(q) {
+                return parsed
+            }
+        }
+
+        // Form 2: Separator line ("---" / "———" / "───") separating quoted header and reply
+        for idx in 1..<(lines.count - 1) {
+            let sep = lines[idx]
+            if sep.count >= 3 && sep.allSatisfy({ $0 == "-" || $0 == "—" || $0 == "─" || $0 == "_" }) {
+                let candidate = lines[..<idx].joined(separator: " ")
+                if let parsed = splitQuoteSenderAndPreview(candidate) {
+                    return parsed
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func splitQuoteSenderAndPreview(_ raw: String) -> QuotedReply? {
+        guard let colon = raw.firstIndex(where: { $0 == ":" || $0 == "：" }) else { return nil }
+        let sender = WeChatText.singleLine(String(raw[..<colon]))
+        let preview = WeChatText.singleLine(String(raw[raw.index(after: colon)...]))
+        guard !sender.isEmpty, sender.count <= 36, !preview.isEmpty,
+              !sender.lowercased().hasPrefix("http"), !preview.hasPrefix("//") else { return nil }
+        let hash = EngineManager.sha256Prefix(EngineManager.normalizeMessageForDedup(preview), length: 16)
+        return QuotedReply(sender: sender, preview: String(preview.prefix(160)), previewHash: hash)
+    }
+
+    /// Extract filename / extension / size metadata only (zero binary data or directory paths).
+    static func extractAttachmentMetadata(_ body: String) -> [AttachmentMeta] {
+        var found: [AttachmentMeta] = []
+        var seen: Set<String> = []
+        let sizeRegex = try? NSRegularExpression(pattern: #"(?i)\b(\d+(?:\.\d+)?\s*(?:KB|MB|GB|B|K|M|G))\b"#)
+        let lines = body.split(whereSeparator: \.isNewline).map { String($0).trimmingCharacters(in: .whitespaces) }
+
+        func sizeNear(_ idx: Int) -> String? {
+            guard let re = sizeRegex else { return nil }
+            let candidates = [lines[idx]] + (idx + 1 < lines.count ? [lines[idx + 1]] : [])
+            for text in candidates {
+                let range = NSRange(text.startIndex..<text.endIndex, in: text)
+                if let m = re.firstMatch(in: text, range: range), let r = Range(m.range(at: 1), in: text) {
+                    return String(text[r]).uppercased()
+                }
+            }
+            return nil
+        }
+
+        let fileRegex = try? NSRegularExpression(
+            pattern: #"([^\s/\\:*?"<>|\[\]()（）]{1,120}\.([A-Za-z0-9]{2,6}))(?=$|[\s,，。；;)）\]])"#
+        )
+        for (idx, line) in lines.enumerated() {
+            var matchedOnLine = false
+            if let re = fileRegex {
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                for match in re.matches(in: line, range: range) {
+                    guard let nr = Range(match.range(at: 1), in: line),
+                          let er = Range(match.range(at: 2), in: line) else { continue }
+                    let rawName = String(line[nr])
+                    let ext = String(line[er]).lowercased()
+                    guard fileExtSet.contains(ext), !line.lowercased().contains("http://\(rawName.lowercased())"),
+                          !line.lowercased().contains("https://\(rawName.lowercased())") else { continue }
+                    let base = (rawName as NSString).lastPathComponent
+                    let key = "file:\(base.lowercased())"
+                    matchedOnLine = true
+                    if seen.insert(key).inserted {
+                        found.append(AttachmentMeta(
+                            name: String(base.prefix(120)),
+                            ext: ext,
+                            mediaType: mediaTypeForExt(ext),
+                            sizeText: sizeNear(idx)
+                        ))
+                    }
+                }
+            }
+            if !matchedOnLine && line.hasPrefix("[文件]") {
+                let rest = line
+                    .replacingOccurrences(of: #"^\[文件\]\s*"#, with: "", options: .regularExpression)
+                    .replacingOccurrences(of: #"(?i)\s+\d+(?:\.\d+)?\s*(?:KB|MB|GB|B|K|M|G)\b.*$"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespaces)
+                let base = (rest as NSString).lastPathComponent
+                if !base.isEmpty {
+                    let ext = (base as NSString).pathExtension.lowercased()
+                    let key = "file:\(base.lowercased())"
+                    if seen.insert(key).inserted {
+                        found.append(AttachmentMeta(
+                            name: String(base.prefix(120)),
+                            ext: ext,
+                            mediaType: mediaTypeForExt(ext),
+                            sizeText: sizeNear(idx)
+                        ))
+                    }
+                }
+            }
+        }
+        return Array(found.prefix(8))
+    }
+
+    private static func mediaTypeForExt(_ ext: String) -> String {
+        switch ext {
+        case "pdf": return "application/pdf"
+        case "doc", "docx": return "application/msword"
+        case "xls", "xlsx", "csv": return "text/spreadsheet"
+        case "ppt", "pptx", "key": return "application/presentation"
+        case "png", "jpg", "jpeg", "webp", "heic", "gif", "svg": return "image/\(ext)"
+        case "mp3", "m4a", "wav": return "audio/\(ext)"
+        case "mp4", "mov": return "video/\(ext)"
+        case "zip", "tar", "gz", "7z", "rar": return "application/archive"
+        default: return "application/octet-stream"
+        }
+    }
+
+    static func extractCommitmentSignals(_ body: String) -> (stage: String?, deadlines: [String]) {
+        let lower = body.lowercased()
+        var stage: String? = nil
+        let rescheduleCues = ["推迟", "改期", "延期", "取消", "先缓一缓", "往后挪", "reschedule", "postpone", "cancel", "delay"]
+        let changeCues = ["改一下", "调整一下", "变更", "需求变了", "改成", "换一下", "change the", "update the scope", "revised"]
+        let promiseCues = ["我来", "我负责", "好的，我", "没问题，我", "我发你", "我整理", "我确认", "答应", "i will", "i'll", "on it", "will send"]
+        let requestCues = ["麻烦", "请帮", "能不能", "帮我", "需要你", "发我一下", "确认下", "please ", "could you", "can you", "need you to"]
+        if rescheduleCues.contains(where: { lower.contains($0) }) {
+            stage = "reschedule_or_cancel"
+        } else if changeCues.contains(where: { lower.contains($0) }) {
+            stage = "change"
+        } else if promiseCues.contains(where: { lower.contains($0) }) {
+            stage = "promise"
+        } else if requestCues.contains(where: { lower.contains($0) }) {
+            stage = "request"
+        }
+
+        var deadlines: [String] = []
+        let patterns = [
+            #"\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}\b"#,
+            #"\d{1,2}月\d{1,2}[日号](?:前|之前)?"#,
+            #"(?:今天|明天|后天|本周[一二三四五六日天]|下周[一二三四五六日天]|周[一二三四五六日天]|月底)(?:下班前|前|之前|晚上|上午|下午)?"#,
+            #"(?i)\b(?:by\s+(?:monday|tuesday|wednesday|thursday|friday|tomorrow|eod|eow)|deadline[:\s]+\S+|ddl[:\s]+\S+)\b"#,
+        ]
+        for pat in patterns {
+            if let re = try? NSRegularExpression(pattern: pat) {
+                let nsRange = NSRange(body.startIndex..<body.endIndex, in: body)
+                for m in re.matches(in: body, range: nsRange) {
+                    if let r = Range(m.range, in: body) {
+                        let s = String(body[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !s.isEmpty && !deadlines.contains(s) {
+                            deadlines.append(s)
+                        }
+                    }
+                }
+            }
+        }
+        return (stage, Array(deadlines.prefix(6)))
+    }
+}

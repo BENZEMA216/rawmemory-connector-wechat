@@ -1,3 +1,4 @@
+import ApplicationServices
 import CryptoKit
 import CoreGraphics
 import Foundation
@@ -16,6 +17,12 @@ final class NativeWeChatOCRSensor {
     private var seenArticleParagraphs: [String: Set<String>] = [:]
     private var seenSurfaceFingerprints: Set<String> = []
     private var inFlight: Bool = false
+    private var inFlightStartedAt: TimeInterval? = nil
+    private var activeCaptureTask: Task<Void, Never>? = nil
+    private var activeCaptureID: UInt64? = nil
+    private var nextCaptureID: UInt64 = 0
+    var captureTimeoutSeconds: TimeInterval = 12.0
+    var inFlightWatchdogSeconds: TimeInterval = 32.0
 
     private enum WeChatWindowSurface {
         case chat
@@ -92,7 +99,7 @@ final class NativeWeChatOCRSensor {
     private var lastSample: TimeInterval?
 
     func interrupt() {
-        stateLock.withLock {
+        let staleTask: Task<Void, Never>? = stateLock.withLock {
             epoch &+= 1
             lastWindow = nil
             lastSample = nil
@@ -101,7 +108,88 @@ final class NativeWeChatOCRSensor {
             lastFrameHashes.removeAll()
             seenArticleParagraphs.removeAll()
             seenSurfaceFingerprints.removeAll()
+            let t = activeCaptureTask
+            activeCaptureTask = nil
+            return t
         }
+        staleTask?.cancel()
+    }
+
+    /// Watchdog recovery for uncooperative ScreenCaptureKit XPC hangs that could otherwise wedge `inFlight` permanently.
+    @discardableResult
+    func recoverStaleInFlightIfNeeded(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        let (wasReset, staleTask): (Bool, Task<Void, Never>?) = stateLock.withLock {
+            guard inFlight, let started = inFlightStartedAt, (now - started) >= inFlightWatchdogSeconds else {
+                return (false, nil)
+            }
+            epoch &+= 1
+            inFlight = false
+            inFlightStartedAt = nil
+            activeCaptureID = nil
+            continuity.interrupt()
+            let t = activeCaptureTask
+            activeCaptureTask = nil
+            return (true, t)
+        }
+        if wasReset {
+            staleTask?.cancel()
+            engine.health?.recordOcrWatchdogReset()
+            fputs("[wechat-connector] ocr_watchdog_reset\n", stderr)
+            return true
+        }
+        return false
+    }
+
+    /// Test hook to simulate a stalled capture pass safely without calling ScreenCaptureKit.
+    func simulateInFlightForTesting(startedAt: TimeInterval) {
+        stateLock.withLock {
+            nextCaptureID &+= 1
+            inFlight = true
+            inFlightStartedAt = startedAt
+            activeCaptureID = nextCaptureID
+            activeCaptureTask = Task { try? await Task.sleep(nanoseconds: 60_000_000_000) }
+        }
+    }
+
+    /// Run a synthetic capture pass through the same `inFlight` / `activeCaptureID` / `interrupt()` lifecycle.
+    func runLifecycleProbeForTesting(work: @escaping @Sendable () async -> Void) async {
+        let now = ProcessInfo.processInfo.systemUptime
+        let passID: UInt64 = stateLock.withLock {
+            nextCaptureID &+= 1
+            let pid = nextCaptureID
+            inFlight = true
+            inFlightStartedAt = now
+            activeCaptureID = pid
+            return pid
+        }
+        engine.health?.setOcrInFlight(true)
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                let stillOwned = self.stateLock.withLock { () -> Bool in
+                    guard self.activeCaptureID == passID else { return false }
+                    self.inFlight = false
+                    self.inFlightStartedAt = nil
+                    self.activeCaptureTask = nil
+                    self.activeCaptureID = nil
+                    return true
+                }
+                if stillOwned { self.engine.health?.setOcrInFlight(false) }
+            }
+            await work()
+            // Mimic unaccepted runCapturePass defer calling interrupt() before returning.
+            self.interrupt()
+        }
+        stateLock.withLock {
+            if activeCaptureID == passID && inFlight {
+                activeCaptureTask = task
+            }
+        }
+        await task.value
+    }
+
+    var isCaptureInFlight: Bool {
+        stateLock.withLock { inFlight }
     }
 
     func setWeChatFrontmost(_ active: Bool) {
@@ -120,7 +208,16 @@ final class NativeWeChatOCRSensor {
     }
 
     func triggerScan(force: Bool) {
-        guard !isPaused(), CGPreflightScreenCaptureAccess(),
+        let paused = isPaused()
+        let screenGranted = CGPreflightScreenCaptureAccess()
+        if let (_, logLine) = engine.health?.updatePermissions(
+            screenCapture: screenGranted,
+            accessibility: AXIsProcessTrusted(),
+            paused: paused
+        ), let logLine {
+            fputs(logLine, stderr)
+        }
+        guard !paused, screenGranted,
               let window = CaptureBoundary.frontWindow() else { interrupt(); return }
         let policy = ChatAmbientPolicy.load(from: engine.dataDir)
         guard policy.ambientOcrEnabled || policy.captureMomentsEnabled ||
@@ -128,21 +225,44 @@ final class NativeWeChatOCRSensor {
                 policy.captureChannelsEnabled || policy.captureMiniProgramEnabled else { interrupt(); return }
 
         let now = ProcessInfo.processInfo.systemUptime
+        _ = recoverStaleInFlightIfNeeded(now: now)
         if stateLock.withLock({
             lastWindow != window || lastPolicy != policy || now - (lastSample ?? now) > 7.5
         }) { interrupt() }
-        guard let generation: UInt64 = stateLock.withLock({
+        guard let (generation, passID): (UInt64, UInt64) = stateLock.withLock({
             guard !inFlight else { return nil }
+            nextCaptureID &+= 1
+            let pid = nextCaptureID
             inFlight = true
+            inFlightStartedAt = now
+            activeCaptureID = pid
             lastWindow = window
             lastPolicy = policy
             lastSample = now
-            return epoch
+            return (epoch, pid)
         }) else { return }
-        Task { [weak self] in
+        engine.health?.setOcrInFlight(true)
+        let task = Task { [weak self] in
             guard let self else { return }
-            defer { self.stateLock.withLock { self.inFlight = false } }
+            defer {
+                let stillOwned = self.stateLock.withLock { () -> Bool in
+                    guard self.activeCaptureID == passID else { return false }
+                    self.inFlight = false
+                    self.inFlightStartedAt = nil
+                    self.activeCaptureTask = nil
+                    self.activeCaptureID = nil
+                    return true
+                }
+                if stillOwned {
+                    self.engine.health?.setOcrInFlight(false)
+                }
+            }
             await self.runCapturePass(policy: policy, force: force, window: window, generation: generation)
+        }
+        stateLock.withLock {
+            if activeCaptureID == passID && inFlight {
+                activeCaptureTask = task
+            }
         }
     }
 
@@ -203,12 +323,21 @@ final class NativeWeChatOCRSensor {
         return .chat
     }
 
+    private struct UncheckedBox<T>: @unchecked Sendable {
+        let value: T
+    }
+
     private func runCapturePass(policy: ChatAmbientPolicy, force: Bool, window: UInt32, generation: UInt64) async {
         let stillPermitted = { [self] in permitted(policy, window: window, generation: generation) }
         var accepted = false
         defer { if !accepted { interrupt() } }
+        let timeoutSec = captureTimeoutSeconds
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            let contentBox = try await AsyncTimeout.run(seconds: timeoutSec, stage: "shareable_content") {
+                let c = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                return UncheckedBox(value: c)
+            }
+            let content = contentBox.value
             guard let win = content.windows.first(where: { $0.windowID == window }),
                   win.windowLayer == 0, win.isOnScreen, win.frame.width >= 320, win.frame.height >= 320,
                   stillPermitted() else { return }
@@ -222,14 +351,22 @@ final class NativeWeChatOCRSensor {
             case .miniProgram: guard policy.captureMiniProgramEnabled else { return }
             case .ignore: return
             }
-            let filter = SCContentFilter(desktopIndependentWindow: win)
+            let filterBox = UncheckedBox(value: SCContentFilter(desktopIndependentWindow: win))
             let cfg = SCStreamConfiguration()
             cfg.width = max(1, Int(win.frame.width) * 2)
             cfg.height = max(1, Int(win.frame.height) * 2)
             cfg.showsCursor = false
             cfg.ignoreShadowsSingleWindow = true
+            let cfgBox = UncheckedBox(value: cfg)
 
-            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            let imageBox = try await AsyncTimeout.run(seconds: timeoutSec, stage: "screenshot_capture") {
+                let img = try await SCScreenshotManager.captureImage(
+                    contentFilter: filterBox.value,
+                    configuration: cfgBox.value
+                )
+                return UncheckedBox(value: img)
+            }
+            let image = imageBox.value
             guard stillPermitted() else { return }
             let winTitle = (win.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let genericTitle = winTitle.isEmpty || winTitle == "微信" || winTitle.lowercased() == "wechat"
@@ -278,8 +415,14 @@ final class NativeWeChatOCRSensor {
                 return true
             }
             if accepted && created > 0 {
+                engine.health?.recordCaptureSuccess(channel: "ocr")
                 await MainActor.run { self.onCaptureSummary(label, created) }
             }
+        } catch let timeout as CaptureTimeoutError {
+            engine.health?.recordOcrTimeout()
+            fputs("[wechat-connector] ocr_capture_timeout stage=\(timeout.stage)\n", stderr)
+        } catch is CancellationError {
+            // Cancelled cleanly by interrupt or foreground switch.
         } catch {
             // An unreadable window breaks continuity. Retry from a fresh frame on the next tick.
         }
@@ -791,6 +934,8 @@ final class NativeWeChatOCRSensor {
             var lastBox: CGRect
             var isGreen: Bool
             var maxRelWidth: Double
+            var recalled: Bool = false
+            var recallActor: String? = nil
         }
         var bubbles: [Bubble] = []
         var pendingSender: (String, Double)? = nil
@@ -815,6 +960,24 @@ final class NativeWeChatOCRSensor {
                 pendingSender = nil
                 continue
             }
+            if !ln.isGreen && relCenter >= 0.25 && relCenter <= 0.75,
+               let recall = WeChatRichContext.parseRecallNotice(txt) {
+                pendingSender = nil
+                let recallSide = recall.actor == "self" ? "self" : "peer"
+                let lineBox = CGRect(x: ln.x, y: ln.y, width: ln.w, height: ln.h)
+                bubbles.append(Bubble(
+                    side: recallSide,
+                    senderLabel: recall.actor == "self" ? nil : recall.actor,
+                    lines: [txt],
+                    yBottom: ln.y,
+                    lastBox: lineBox,
+                    isGreen: false,
+                    maxRelWidth: relWidth,
+                    recalled: true,
+                    recallActor: recall.actor
+                ))
+                continue
+            }
             let side = (ln.isGreen || (relRight >= 0.80 && relLeft >= 0.30)) ? "self" : "peer"
             if side == "peer" && isGroup && relLeft <= 0.20 && txt.count <= 18
                 && txt.rangeOfCharacter(from: puncChars) == nil && !txt.contains("http")
@@ -827,7 +990,7 @@ final class NativeWeChatOCRSensor {
             let yTop = ln.y + ln.h
             let maxGap = max(0.026, ln.h * 1.65)
             let lineBox = CGRect(x: ln.x, y: ln.y, width: ln.w, height: ln.h)
-            if var prev = bubbles.last, prev.side == side, prev.isGreen == ln.isGreen,
+            if var prev = bubbles.last, !prev.recalled, prev.side == side, prev.isGreen == ln.isGreen,
                pendingSender == nil, (prev.yBottom - yTop) >= 0.0, (prev.yBottom - yTop) <= maxGap,
                !(rgba?.hasBubbleGap(prevBox: prev.lastBox, nextBox: lineBox, isGreen: ln.isGreen) ?? false)
             {
@@ -875,24 +1038,73 @@ final class NativeWeChatOCRSensor {
             continuity.token(window: window, sid: sid, now: ProcessInfo.processInfo.systemUptime)
         }
         let epHash = EngineManager.sha256Prefix("wechat:\(sid):\(dayStr):\(sample)", length: 14)
+        let threadID = "wx_thr_\(sid)_\(dayStr)"
         var occurrences: [String: Int] = [:]
         let devID = EngineManager.defaultDeviceID()
 
         var events: [[String: Any]] = []
+        var prevSourceID: String? = nil
         for (idx, b) in bubbles.enumerated() {
             let body = b.lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !Self.noiseExact.contains(body), OCRQuality.accepts(body) else { continue }
-            let actor = b.side == "self" ? "self" : (b.senderLabel ?? (isGroup ? "peer" : normName))
+            let actor = b.recalled
+                ? (b.recallActor ?? (b.side == "self" ? "self" : normName))
+                : (b.side == "self" ? "self" : (b.senderLabel ?? (isGroup ? "peer" : normName)))
             let sender = isGroup && b.side != "self" ? "|\(actor)" : ""
             let key = "wx_vis|\(sid)|\(dayStr)|\(b.side)|\(EngineManager.normalizeMessageForDedup(body))\(sender)"
             let occurrence = occurrences[key, default: 0]
             occurrences[key] = occurrence + 1
             let fp = EngineManager.sha256Prefix(occurrence == 0 ? key : "\(key)|#\(occurrence)", length: 20)
+            let sourceID = "wechat:\(sid):ocr:\(fp)"
             let tStart = nowMs + Int64(idx + 1)
-            var content: [String: Any] = ["title": "\(normName) · \(actor)", "text": body]
+            let evTitle = "\(normName) · \(actor)"
+            var content: [String: Any] = ["title": evTitle, "text": body]
             if let r = body.range(of: #"https?://[^\s<>\"'`()\[\]{}\u4e00-\u9fff]+"#, options: .regularExpression) {
                 content["url"] = String(body[r]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?)'\"`"))
             }
+
+            var ctx: [String: Any] = [
+                "platform": "wechat",
+                "session_id": sid,
+                "session_name": normName,
+                "thread_id": threadID,
+                "message_seq": idx,
+                "is_group": isGroup,
+                "bubble_side": b.side,
+                "visible_occurrence": occurrence,
+                "green_bubble_detected": b.isGreen,
+                "recalled": b.recalled,
+                "message_state": b.recalled ? "recalled" : "active",
+                "evidence_type": "visible_screen",
+                "capture_mode": "apple_vision_ocr_native_app",
+            ]
+            if let prevSourceID { ctx["previous_source_id"] = prevSourceID }
+            if let recallActor = b.recallActor { ctx["recall_actor"] = recallActor }
+
+            var hashExtra: [String: String] = [
+                "sid": sid,
+                "actor": actor,
+                "recalled": b.recalled ? "1" : "0",
+            ]
+            if !b.recalled {
+                if let quote = WeChatRichContext.parseQuotedReply(body) {
+                    ctx["is_reply"] = true
+                    ctx["reply_to_sender"] = quote.sender
+                    ctx["reply_to_preview"] = quote.preview
+                    ctx["reply_to_hash"] = quote.previewHash
+                    hashExtra["reply_hash"] = quote.previewHash
+                }
+                let attachments = WeChatRichContext.extractAttachmentMetadata(body)
+                if !attachments.isEmpty {
+                    ctx["attachments"] = attachments.map { $0.toDict() }
+                    hashExtra["attachments"] = attachments.map { $0.name }.joined(separator: ",")
+                }
+                let (stage, deadlines) = WeChatRichContext.extractCommitmentSignals(body)
+                if let stage { ctx["commitment_stage"] = stage }
+                if !deadlines.isEmpty { ctx["deadline_hints"] = deadlines }
+            }
+
+            let contentHash = EngineManager.computeContentHash(title: evTitle, text: body, extra: hashExtra)
             var ev: [String: Any] = [
                 "source": "wechat",
                 "kind": "visible_message",
@@ -902,20 +1114,11 @@ final class NativeWeChatOCRSensor {
                 "device_id": devID,
                 "episode_id": "ep_chat_\(epHash)",
                 "content": content,
-                "context": [
-                    "platform": "wechat",
-                    "session_id": sid,
-                    "session_name": normName,
-                    "is_group": isGroup,
-                    "bubble_side": b.side,
-                    "visible_occurrence": occurrence,
-                    "green_bubble_detected": b.isGreen,
-                    "evidence_type": "visible_screen",
-                    "capture_mode": "apple_vision_ocr_native_app",
-                ],
+                "context": ctx,
                 "provenance": [
                     "connector": "wechat-vision-ocr",
-                    "source_id": "wechat:\(sid):ocr:\(fp)",
+                    "source_id": sourceID,
+                    "content_hash": contentHash,
                     "locator": "wechat://vision-ocr/\(sid)#\(fp)",
                 ],
                 "privacy": [
@@ -926,6 +1129,7 @@ final class NativeWeChatOCRSensor {
             ]
             if let p = proj { ev["project"] = p }
             events.append(ev)
+            prevSourceID = sourceID
         }
         return events.isEmpty ? nil : (normName, events)
     }
@@ -1060,6 +1264,7 @@ final class NativeWeChatOCRSensor {
                 "provenance": [
                     "connector": "wechat-vision-ocr",
                     "source_id": "wechat:moments:ocr:\(fp)",
+                    "content_hash": EngineManager.computeContentHash(title: "\(author) 的朋友圈", text: body),
                     "locator": "wechat://moments#\(fp)",
                 ],
                 "privacy": [
@@ -1179,6 +1384,7 @@ final class NativeWeChatOCRSensor {
             "provenance": [
                 "connector": "wechat-vision-ocr",
                 "source_id": "wechat:\(articleID):chunk:\(chunkFp)",
+                "content_hash": EngineManager.computeContentHash(title: title, text: chunkBody),
                 "locator": "wechat://article/\(articleID)#\(chunkFp)",
             ],
             "privacy": [
@@ -1269,6 +1475,7 @@ final class NativeWeChatOCRSensor {
             "provenance": [
                 "connector": "wechat-vision-ocr",
                 "source_id": "wechat:\(surfaceKey):ocr:\(fp)",
+                "content_hash": EngineManager.computeContentHash(title: title, text: String(body.prefix(4000))),
                 "locator": "wechat://\(surfaceKey)#\(fp)",
             ],
             "privacy": [

@@ -243,6 +243,7 @@ struct ChatAmbientPolicy: Equatable {
 final class EngineManager: @unchecked Sendable {
     let dataDir: URL
     let baseURL: URL
+    let health: DaemonHealthTracker?
     private let session: URLSession
     private let knownLock = NSLock()
     private var knownSessionsCache: [(sid: String, name: String)] = []
@@ -250,9 +251,10 @@ final class EngineManager: @unchecked Sendable {
     private let dedupLock = NSLock()
     private var recentMessages: [(sid: String, norm: String, kind: String, ts: TimeInterval)] = []
 
-    init(dataDir: URL, baseURL: URL) {
+    init(dataDir: URL, baseURL: URL, health: DaemonHealthTracker? = nil) {
         self.dataDir = dataDir
         self.baseURL = baseURL
+        self.health = health
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 10.0
         cfg.timeoutIntervalForResource = 15.0
@@ -397,30 +399,76 @@ final class EngineManager: @unchecked Sendable {
         req.httpBody = body
         do {
             let (data, resp) = try await session.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else { return nil }
-            guard let count = Self.acknowledged(obj, expected: events.count) else { return nil }
+            guard let http = resp as? HTTPURLResponse else {
+                health?.recordDeliveryFailure(code: "invalid_response")
+                return nil
+            }
+            guard (200...299).contains(http.statusCode) else {
+                health?.recordDeliveryFailure(code: "http_\(http.statusCode)")
+                return nil
+            }
+            guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                health?.recordDeliveryFailure(code: "invalid_json")
+                return nil
+            }
+            guard let count = Self.acknowledged(obj, expected: events.count) else {
+                health?.recordDeliveryFailure(code: "short_ack")
+                return nil
+            }
+            health?.recordDeliveryOk()
             for event in events {
                 guard let message = MessageSignature(event) else { continue }
                 recordCapturedMessage(sid: message.key, text: message.text, kind: message.kind)
             }
             return count
         } catch {
+            health?.recordDeliveryFailure(code: "network_error")
             return nil
         }
     }
 
-    static func acknowledged(_ reply: [String: Any], expected: Int) -> Int? {
-        let fields = ["created", "updated", "existing", "deleted_skipped"]
-        var acknowledged = 0
-        for field in fields where reply[field] != nil {
-            guard let raw = reply[field] as? NSNumber, CFGetTypeID(raw) != CFBooleanGetTypeID(),
-                  let count = reply[field] as? Int, count >= 0, count <= expected - acknowledged else { return nil }
-            acknowledged += count
+    static func computeContentHash(title: String, text: String, extra: [String: String] = [:]) -> String {
+        var parts = [
+            "t=" + title.trimmingCharacters(in: .whitespacesAndNewlines),
+            "b=" + text.trimmingCharacters(in: .whitespacesAndNewlines),
+        ]
+        for k in extra.keys.sorted() {
+            parts.append("\(k)=\(extra[k] ?? "")")
         }
-        guard acknowledged == expected else { return nil }
-        return reply["created"] as? Int ?? 0
+        return sha256Prefix(parts.joined(separator: "\u{1F}"), length: 16)
+    }
+
+    static func acknowledged(_ reply: [String: Any], expected: Int) -> Int? {
+        // NSNumber bridges true, 1.0 and 1 to Int. Only a JSON integer is a count.
+        func count(_ value: Any?) -> Int? {
+            guard let raw = value as? NSNumber, CFGetTypeID(raw) != CFBooleanGetTypeID(),
+                  !CFNumberIsFloatType(raw), let n = raw as? Int, n >= 0 else { return nil }
+            return n
+        }
+        guard expected >= 0 else { return nil }
+        if let raw = reply["ok"] {
+            guard let flag = raw as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(),
+                  flag.boolValue else { return nil }
+        }
+        if let status = reply["status"] {
+            guard let value = status as? String, ["ok", "success"].contains(value) else { return nil }
+        }
+        if let err = reply["error"], !(err is NSNull), (err as? String) != "" { return nil }
+        if let errors = reply["errors"], !(errors is NSNull),
+           (errors as? [Any])?.isEmpty != true { return nil }
+        for field in ["failed", "rejected", "dropped", "spooled"] where reply[field] != nil {
+            guard count(reply[field]) == 0 else { return nil }
+        }
+        for field in ["submitted", "accepted"] where reply[field] != nil {
+            guard count(reply[field]) == expected else { return nil }
+        }
+        var total = 0
+        for field in ["created", "updated", "existing", "deleted_skipped"] where reply[field] != nil {
+            guard let n = count(reply[field]), n <= expected - total else { return nil }
+            total += n
+        }
+        guard total == expected else { return nil }
+        return count(reply["created"]) ?? 0
     }
 
     static func sha256Prefix(_ text: String, length: Int = 20) -> String {

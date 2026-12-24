@@ -7,16 +7,21 @@ import Foundation
 /// Runs completely outside Raw Memory.app and communicates strictly via localhost HTTP `/api/v2/events/batch`.
 @MainActor
 final class HelperDelegate: NSObject, NSApplicationDelegate {
+    private let dataDir: URL
+    private let health: DaemonHealthTracker
     private let engine: EngineManager
     private let ocrSensor: NativeWeChatOCRSensor
     private let notifSensor: NativeWeChatNotifSensor
     private var appObserver: NSObjectProtocol?
     private var refreshTimer: Timer?
     private var interruptions: [NSObjectProtocol] = []
+    private var wakeObservers: [NSObjectProtocol] = []
     private var isWeChatActive: Bool = false
 
-    init(dataDir: URL, baseURL: URL) {
-        self.engine = EngineManager(dataDir: dataDir, baseURL: baseURL)
+    init(dataDir: URL, baseURL: URL, stateDir: URL) {
+        self.dataDir = dataDir
+        self.health = DaemonHealthTracker(healthURL: stateDir.appendingPathComponent("daemon_health.json"))
+        self.engine = EngineManager(dataDir: dataDir, baseURL: baseURL, health: health)
         self.ocrSensor = NativeWeChatOCRSensor(
             engine: engine,
             isPaused: { CaptureBoundary.paused(in: dataDir) || !CaptureBoundary.sessionAvailable() },
@@ -34,14 +39,26 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         super.init()
     }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        fputs("[wechat-connector] started\n", stderr)
-        Task { await engine.refreshKnownSessions() }
-        notifSensor.start()
-
+    private func refreshHealthAndSensors() {
+        let (_, logLine) = health.updatePermissions(
+            screenCapture: CGPreflightScreenCaptureAccess(),
+            accessibility: AXIsProcessTrusted(),
+            paused: CaptureBoundary.paused(in: dataDir) || !CaptureBoundary.sessionAvailable()
+        )
+        if let logLine { fputs(logLine, stderr) }
+        notifSensor.recheckAttachment()
+        _ = ocrSensor.recoverStaleInFlightIfNeeded()
         if let front = NSWorkspace.shared.frontmostApplication {
             handleActivation(front)
         }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        fputs("[wechat-connector] started\n", stderr)
+        refreshHealthAndSensors()
+        Task { await engine.refreshKnownSessions() }
+        notifSensor.start()
+
         appObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
@@ -59,9 +76,21 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated { self?.ocrSensor.interrupt() }
             })
         }
+        for event in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification,
+                      NSWorkspace.sessionDidBecomeActiveNotification] {
+            wakeObservers.append(center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isWeChatActive = false
+                    self?.refreshHealthAndSensors()
+                }
+            })
+        }
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
-            guard let eng = self?.engine else { return }
-            Task { await eng.refreshKnownSessions() }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.refreshHealthAndSensors()
+                Task { await self.engine.refreshKnownSessions() }
+            }
         }
     }
 
@@ -79,6 +108,8 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         }
         for observer in interruptions { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         interruptions.removeAll()
+        for observer in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        wakeObservers.removeAll()
         refreshTimer?.invalidate()
         ocrSensor.stop()
         notifSensor.stop()
@@ -91,6 +122,14 @@ func parseArg(_ flag: String, default fallback: String) -> String {
         return args[idx + 1]
     }
     return fallback
+}
+
+if CommandLine.arguments.contains("--check-permissions") {
+    let screenOk = CGPreflightScreenCaptureAccess()
+    let axOk = AXIsProcessTrusted()
+    let status = (screenOk && axOk) ? "ok" : ((!screenOk && !axOk) ? "permission_required" : "degraded")
+    print("{\"status\":\"\(status)\",\"screen_capture_granted\":\(screenOk),\"accessibility_trusted\":\(axOk)}")
+    exit(0)
 }
 
 if CommandLine.arguments.contains("--request-permissions") {
@@ -107,6 +146,12 @@ let dataDirPath = parseArg(
     "--data-dir",
     default: ProcessInfo.processInfo.environment["RAW_MEMORY_DATA_DIR"] ?? defaultData
 )
+let defaultState = URL(fileURLWithPath: dataDirPath)
+    .appendingPathComponent("plugin_state/rawmemory-connector-wechat").path
+let stateDirPath = parseArg(
+    "--state-dir",
+    default: ProcessInfo.processInfo.environment["RAW_MEMORY_PLUGIN_STATE_DIR"] ?? defaultState
+)
 let endpointStr = parseArg(
     "--endpoint",
     default: ProcessInfo.processInfo.environment["RAW_MEMORY_WORKBENCH_URL"] ?? "http://127.0.0.1:8765"
@@ -119,7 +164,11 @@ guard let baseURL = LocalHub.endpoint(endpointStr) else {
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
-    let delegate = HelperDelegate(dataDir: URL(fileURLWithPath: dataDirPath), baseURL: baseURL)
+    let delegate = HelperDelegate(
+        dataDir: URL(fileURLWithPath: dataDirPath),
+        baseURL: baseURL,
+        stateDir: URL(fileURLWithPath: stateDirPath)
+    )
     app.delegate = delegate
     withExtendedLifetime(delegate) { app.run() }
 }

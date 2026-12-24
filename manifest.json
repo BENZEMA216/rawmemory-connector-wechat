@@ -2,7 +2,7 @@
   "schema_version": 2,
   "id": "rawmemory-connector-wechat",
   "name": "微信连接器 (社区插件)",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connector-wechat",
@@ -175,6 +175,15 @@
         "scripts/sync_inbox.py",
         "--endpoint",
         "{workbench_url}"
+      ]
+    },
+    {
+      "id": "check_permissions",
+      "label": "只读检查 macOS 权限状态",
+      "description": "静默检查录屏与辅助功能 TCC 授权状态（不弹窗）",
+      "command": [
+        "bin/wechat-connector-helper",
+        "--check-permissions"
       ]
     },
     {
