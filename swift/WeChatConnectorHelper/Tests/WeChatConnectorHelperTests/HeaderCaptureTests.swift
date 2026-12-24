@@ -70,6 +70,24 @@ final class HeaderCaptureTests: XCTestCase {
         }
     }
 
+    func testSeparateOrCroppedSuffixCannotGrantAccessToAPrefix() {
+        policy.ocrCaptureAllLocalOnly = false
+        let key = ChatAmbientPolicy.canonicalSessionID(for: "ORCHARD ROOM")
+        policy.allowSessions = [key]
+        for x in [0.36, 0.84] {
+            let observations = [item("ORCHARD ROOM", 0.13, 0.955), item("PRIVATE", x, 0.95),
+                                item("MESSAGE TEXT", 0.12, 0.66)]
+            let batch = sensor.buildEvents(observations: observations, paneLeft: 0, overrideTitle: nil,
+                                           policy: policy, window: 41)
+            XCTAssertNil(batch?.0)
+        }
+        let clipped = Item(text: "ORCHARD ROOM", x: 0.10, y: 0.95, w: 0.89, h: 0.02,
+                           confidence: 0.98, isGreen: false)
+        let batch = sensor.buildEvents(observations: [clipped, item("MESSAGE TEXT", 0.12, 0.66)],
+                                       paneLeft: 0, overrideTitle: nil, policy: policy, window: 42)
+        XCTAssertNil(batch?.0)
+    }
+
     func testBodyMatchingAuthorizedTitleCannotInheritItsGrant() throws {
         let image = try frame(2000, false, true)
         policy.allowSessions = [ChatAmbientPolicy.canonicalSessionID(for: "OTHER ROOM")]

@@ -866,17 +866,19 @@ final class NativeWeChatOCRSensor {
     private static func leftHeaderGroup(
         from observations: [ObsItem], paneLeft: Double, paneWidth: Double, maxStartRelX: Double
     ) -> String? {
-        let candidates = observations.filter { ($0.x - paneLeft) / paneWidth <= 0.72 }
+        let candidates = observations.filter { $0.x >= paneLeft && $0.x < paneLeft + paneWidth }
         func middle(_ item: ObsItem) -> Double { item.y + 0.5 * item.h }
         guard let top = candidates.max(by: { middle($0) < middle($1) }) else { return nil }
         let row = candidates.filter {
             let tolerance = min(0.12, max(0.015, 0.75 * max($0.h, top.h)))
             return middle(top) - middle($0) <= tolerance
         }.sorted { $0.x < $1.x }
-        guard let first = row.first, (first.x - paneLeft) / paneWidth <= maxStartRelX else { return nil }
+        // A clipped name or a second group could turn an unapproved room into an approved prefix.
+        guard let first = row.first, (first.x - paneLeft) / paneWidth <= maxStartRelX,
+              row.allSatisfy({ ($0.x + $0.w - paneLeft) / paneWidth < 0.96 }) else { return nil }
         var right = first.x, fragments: [String] = []
         for item in row {
-            if item.x - right > 0.06 * paneWidth { break }
+            if item.x - right > 0.06 * paneWidth { return nil }
             guard item.cleaned(header: true) != nil else { return nil }
             fragments.append(item.text)
             right = max(right, item.x + item.w)

@@ -79,11 +79,11 @@
 ## 本地从源码构建与重新打包
 
 ```bash
-# 公开发布包推荐使用 ad-hoc 签名（不绑定个人开发者证书）
+# 默认使用 ad-hoc 签名，构建时校验签名并检查本机路径残留
 CODESIGN_IDENTITY="-" ./scripts/build_plugin.sh
 
-# 本机自用如需跨重建保留 macOS 权限，可省略 CODESIGN_IDENTITY 自动使用本地开发证书
-./scripts/build_plugin.sh
+# 仅本机调试如需沿用开发证书，显式指定本机已有的签名身份
+CODESIGN_IDENTITY="$LOCAL_SIGNING_IDENTITY" ./scripts/build_plugin.sh
 ```
 
 构建完成后将在 `dist/` 产出：
