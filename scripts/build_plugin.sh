@@ -10,20 +10,28 @@ mkdir -p "$BIN_DIR" "$DIST_DIR"
 
 echo "[rawmemory-connector-wechat] Building standalone Swift helper..."
 (cd "$PKG_DIR" && swift build -c release)
-cp "$PKG_DIR/.build/release/wechat-connector-helper" "$BIN_DIR/wechat-connector-helper"
-chmod +x "$BIN_DIR/wechat-connector-helper" "$ROOT_DIR/scripts/sync_inbox.py"
+HELPER="$BIN_DIR/wechat-connector-helper"
+cp "$PKG_DIR/.build/release/wechat-connector-helper" "$HELPER"
+chmod +x "$HELPER" "$ROOT_DIR/scripts/sync_inbox.py"
 
-# Sign locally if an Apple Development identity is present so macOS TCC permissions persist across rebuilds
-SIGN_ID="${CODESIGN_IDENTITY:-}"
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/{print $2; exit}')"
+# Strip debug map paths and build-host Swift library search paths from our copy only.
+if codesign -d "$HELPER" >/dev/null 2>&1; then
+  codesign --remove-signature "$HELPER"
 fi
-if [ -n "$SIGN_ID" ]; then
-  echo "[rawmemory-connector-wechat] Codesigning helper binary with local identity..."
-  codesign --force --sign "$SIGN_ID" "$BIN_DIR/wechat-connector-helper"
-else
-  codesign --force --sign - "$BIN_DIR/wechat-connector-helper" || true
-fi
+xcrun strip -S "$HELPER"
+RPATHS="$(xcrun otool -l "$HELPER" | sed -n 's/^[[:space:]]*path \(.*\) (offset [0-9][0-9]*)$/\1/p')"
+while IFS= read -r entry; do
+  case "$entry" in
+    ""|/usr/lib/swift|@executable_path|@loader_path|@executable_path/*|@loader_path/*) ;;
+    */usr/lib/swift*/macosx|*/Library/Developer/Frameworks) xcrun install_name_tool -delete_rpath "$entry" "$HELPER" ;;
+    *) echo "Unexpected runtime search path in helper" >&2; exit 1 ;;
+  esac
+done <<< "$RPATHS"
+
+# A developer identity is an explicit local-only choice. Never pick one from Keychain.
+SIGN_ID="${CODESIGN_IDENTITY:--}"
+codesign --force --sign "$SIGN_ID" "$HELPER"
+codesign --verify --strict "$HELPER"
 
 python3 - "$ROOT_DIR" "$DIST_DIR" <<'PY'
 import hashlib, json, sys, zipfile
@@ -34,6 +42,9 @@ dist = Path(sys.argv[2])
 manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
 pkg_name = f"{manifest['id']}-v{manifest['version']}.rmplugin"
 pkg_path = dist / pkg_name
+helper = (root / "bin/wechat-connector-helper").read_bytes()
+if any(marker in helper for marker in (b"/Users/", b"/private/tmp/", b"/Volumes/", bytes(root))):
+    raise SystemExit("Helper still contains a build machine path")
 
 # Include only runtime files. A worktree can also contain private calibration fixtures.
 runtime_files = ["manifest.json", "README.md", "bin/wechat-connector-helper", "scripts/sync_inbox.py"]
