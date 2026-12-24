@@ -36,6 +36,10 @@ final class NativeWeChatNotifSensor {
         }
     }
 
+    func recheckAttachment() {
+        attachIfNeeded()
+    }
+
     func stop() {
         reattachTimer?.invalidate()
         reattachTimer = nil
@@ -46,11 +50,37 @@ final class NativeWeChatNotifSensor {
         ncPid = 0
     }
 
+    private func reportHealth(axTrusted: Bool, attached: Bool) {
+        if let (_, logLine) = engine.health?.updatePermissions(
+            screenCapture: CGPreflightScreenCaptureAccess(),
+            accessibility: axTrusted,
+            paused: isPaused(),
+            notifAttached: attached
+        ), let logLine {
+            fputs(logLine, stderr)
+        }
+    }
+
     private func attachIfNeeded() {
-        guard AXIsProcessTrusted() else { return }
+        let axTrusted = AXIsProcessTrusted()
+        guard axTrusted else {
+            if let oldObs = observer {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(oldObs), .defaultMode)
+                observer = nil
+            }
+            ncPid = 0
+            reportHealth(axTrusted: false, attached: false)
+            return
+        }
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui")
-        guard let nc = apps.first else { return }
-        if nc.processIdentifier == ncPid && observer != nil { return }
+        guard let nc = apps.first else {
+            reportHealth(axTrusted: true, attached: false)
+            return
+        }
+        if nc.processIdentifier == ncPid && observer != nil && kill(ncPid, 0) == 0 {
+            reportHealth(axTrusted: true, attached: true)
+            return
+        }
 
         if let oldObs = observer {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(oldObs), .defaultMode)
@@ -64,7 +94,11 @@ final class NativeWeChatNotifSensor {
             watcher.handleBannerElement(element)
             watcher.scanCurrentWindows()
         }
-        guard AXObserverCreate(ncPid, cb, &newObs) == .success, let obs = newObs else { return }
+        guard AXObserverCreate(ncPid, cb, &newObs) == .success, let obs = newObs else {
+            ncPid = 0
+            reportHealth(axTrusted: true, attached: false)
+            return
+        }
         let appElem = AXUIElementCreateApplication(ncPid)
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         AXObserverAddNotification(obs, appElem, kAXWindowCreatedNotification as CFString, refcon)
@@ -72,6 +106,7 @@ final class NativeWeChatNotifSensor {
         AXObserverAddNotification(obs, appElem, kAXLayoutChangedNotification as CFString, refcon)
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
         observer = obs
+        reportHealth(axTrusted: true, attached: true)
     }
 
     private func axString(_ el: AXUIElement, _ attr: String) -> String {
@@ -129,9 +164,19 @@ final class NativeWeChatNotifSensor {
         collectStrings(elem, depth: 0, out: &rawLines)
         guard let ev = bannerEvent(lines: rawLines, policy: policy) else { return }
         Task { [engine, isPaused, onCaptureSummary] in
-            if let created = await engine.ingestBatch([ev], while: {
+            let permittedCheck = {
                 !isPaused() && policy == ChatAmbientPolicy.load(from: engine.dataDir)
-            }), created > 0 {
+            }
+            var created = await engine.ingestBatch([ev], while: permittedCheck)
+            if created == nil && permittedCheck() {
+                // One bounded retry for transient Hub SQLite lock / 503 since banners vanish quickly.
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if permittedCheck() {
+                    created = await engine.ingestBatch([ev], while: permittedCheck)
+                }
+            }
+            if let created, created > 0 {
+                engine.health?.recordCaptureSuccess(channel: "notif")
                 await MainActor.run { onCaptureSummary("notification", created) }
             }
         }
@@ -213,12 +258,52 @@ final class NativeWeChatNotifSensor {
         let df = DateFormatter()
         df.dateFormat = "yyyyMMdd"
         df.timeZone = TimeZone(secondsFromGMT: 0)
-        let epHash = EngineManager.sha256Prefix("wechat:\(sid):\(df.string(from: Date()))", length: 14)
+        let dayStr = df.string(from: Date())
+        let epHash = EngineManager.sha256Prefix("wechat:\(sid):\(dayStr)", length: 14)
+        let threadID = "wx_thr_\(sid)_\(dayStr)"
+        let recall = WeChatRichContext.parseRecallNotice(bodyText)
+        let evTitle = "\(finalName) · \(actor)"
 
-        var content: [String: Any] = ["title": "\(finalName) · \(actor)", "text": bodyText]
+        var content: [String: Any] = ["title": evTitle, "text": bodyText]
         if let r = bodyText.range(of: #"https?://[^\s<>\"'`()\[\]{}\u4e00-\u9fff]+"#, options: .regularExpression) {
             content["url"] = String(bodyText[r]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?)'\"`"))
         }
+        var ctx: [String: Any] = [
+            "platform": "wechat",
+            "session_id": sid,
+            "session_name": finalName,
+            "thread_id": threadID,
+            "is_group": isGroup,
+            "recalled": recall != nil,
+            "message_state": recall != nil ? "recalled" : "active",
+            "evidence_type": "os_notification",
+            "capture_mode": "macos_notification_ax_native_app",
+        ]
+        var hashExtra: [String: String] = [
+            "sid": sid,
+            "actor": actor,
+            "recalled": recall != nil ? "1" : "0",
+        ]
+        if let recall {
+            ctx["recall_actor"] = recall.actor
+        } else {
+            if let quote = WeChatRichContext.parseQuotedReply(bodyText) {
+                ctx["is_reply"] = true
+                ctx["reply_to_sender"] = quote.sender
+                ctx["reply_to_preview"] = quote.preview
+                ctx["reply_to_hash"] = quote.previewHash
+                hashExtra["reply_hash"] = quote.previewHash
+            }
+            let attachments = WeChatRichContext.extractAttachmentMetadata(bodyText)
+            if !attachments.isEmpty {
+                ctx["attachments"] = attachments.map { $0.toDict() }
+                hashExtra["attachments"] = attachments.map { $0.name }.joined(separator: ",")
+            }
+            let (stage, deadlines) = WeChatRichContext.extractCommitmentSignals(bodyText)
+            if let stage { ctx["commitment_stage"] = stage }
+            if !deadlines.isEmpty { ctx["deadline_hints"] = deadlines }
+        }
+        let contentHash = EngineManager.computeContentHash(title: evTitle, text: bodyText, extra: hashExtra)
         var ev: [String: Any] = [
             "source": "wechat",
             "kind": "notification_message",
@@ -228,17 +313,11 @@ final class NativeWeChatNotifSensor {
             "device_id": EngineManager.defaultDeviceID(),
             "episode_id": "ep_chat_\(epHash)",
             "content": content,
-            "context": [
-                "platform": "wechat",
-                "session_id": sid,
-                "session_name": finalName,
-                "is_group": isGroup,
-                "evidence_type": "os_notification",
-                "capture_mode": "macos_notification_ax_native_app",
-            ],
+            "context": ctx,
             "provenance": [
                 "connector": "wechat-notification",
                 "source_id": "wechat:\(sid):notif:\(fp)",
+                "content_hash": contentHash,
                 "locator": "wechat://notification/\(sid)#\(fp)",
             ],
             "privacy": [

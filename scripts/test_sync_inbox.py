@@ -1,9 +1,19 @@
 """Synthetic export fields and privacy-safe delivery receipts."""
 import codecs
 import json
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 
-from sync_inbox import clean_message, decode_export, sanitize_text, summary
+from sync_inbox import (
+    clean_message,
+    decode_export,
+    normalize_export_message,
+    parse_message_metadata,
+    sanitize_text,
+    summary,
+)
 
 
 class ExportTests(unittest.TestCase):
@@ -114,9 +124,119 @@ class InboxTests(unittest.TestCase):
             self.assertNotIn("private-file",json.dumps(partial))
             self.assertNotIn("do-not-echo",json.dumps(partial))
 
+    def test_short_or_impossible_receipts_cannot_succeed(self):
+        receipt = {"collector": "chat", "status": "ok", "created": 1, "updated": 0, "existing": 0,
+                   "events_emitted": 2, "deleted_skipped": 1}
+        self.assertEqual(summary({"report": receipt})["status"], "ok")
+        for field in ("created", "updated", "existing", "events_emitted", "deleted_skipped"):
+            broken = dict(receipt)
+            del broken[field]
+            self.assertNotEqual(summary({"report": broken})["status"], "ok")
+        for field, n in (("created", 3), ("deleted_skipped", -1), ("events_emitted", True)):
+            self.assertNotEqual(summary({"report": dict(receipt, **{field: n})})["status"], "ok")
+
+    def test_recall_has_no_message_payload_and_does_not_match_multiline_prose(self):
+        for msg in ('“Participant”撤回了一条消息', '你撤回了一条消息 重新编辑', 'You recalled a message'):
+            result = normalize_export_message(msg)
+            self.assertTrue(result["recalled"])
+            self.assertEqual(result["text"], "")
+        for msg in ("first line\nYou recalled a message", "第一行&#10;你撤回了一条消息"):
+            result = normalize_export_message(msg)
+            self.assertFalse(result["recalled"])
+            self.assertIn("\n", result["text"])
+
+    def test_export_prefers_unique_message_references_and_omits_linked_excerpt(self):
+        notice = "<sysmsg><revokemsg><messageId>100</messageId>{}</revokemsg></sysmsg>"
+        reply = "<msg><appmsg><title>Reply</title><refermsg><messageId>100</messageId>" \
+                "<content>WithheldMarker</content></refermsg></appmsg></msg>"
+        self.assertEqual(normalize_export_message(notice.format(""))["recalled_source_id"], "100")
+        for other in ("<otherId>200</otherId>", "<svrid>0</svrid>", "<newmsgid>a/b</newmsgid>"):
+            self.assertNotIn("recalled_source_id", normalize_export_message(notice.format(other)))
+        normalized = normalize_export_message(reply)
+        self.assertEqual(normalized["reply_to_id"], "100")
+        self.assertNotIn("WithheldMarker", json.dumps(normalized))
+        invalid = normalize_export_message(notice.format("").replace("messageId", "actorId"))
+        self.assertNotIn("recalled_source_id", invalid)
+
+    def test_conflicting_references_cannot_target_a_message_or_echo_a_quote(self):
+        notice = ("<sysmsg><revokemsg><messageId>100</messageId></revokemsg>"
+                  "<wrapper><revokemsg><messageId>200</messageId></revokemsg></wrapper></sysmsg>")
+        self.assertNotIn("recalled_source_id", normalize_export_message(notice))
+        for extra in ("<svrid>200</svrid>", "</refermsg><refermsg><messageId>200</messageId>"):
+            card = ("<msg><appmsg><title>Reply</title><refermsg><messageId>100</messageId>"
+                    f"{extra}<content>WithheldMarker</content></refermsg></appmsg></msg>")
+            result = normalize_export_message(card)
+            self.assertNotIn("reply_to_id", result)
+            self.assertNotIn("WithheldMarker", json.dumps(result))
+
+    def test_oversized_export_and_invalid_endpoint_fail_without_echo(self):
+        script = str(Path(__file__).with_name("sync_inbox.py"))
+        for args, payload in ((["--normalize-export"], b"private-marker" + b"x" * 1048576),
+                              (["--endpoint", "http://localhost:private-marker"], b""),
+                              (["--endpoint", "https://private-marker@example.org"], b"")):
+            run = subprocess.run([sys.executable, script, *args], input=payload, capture_output=True, timeout=5)
+            self.assertEqual(run.returncode, 2)
+            self.assertNotIn(b"private-marker", run.stdout + run.stderr)
+            self.assertNotIn(b"Traceback", run.stderr)
+
     def test_invalid_reply(self):
         for item in (None, {}, {"status":"ok"}, {"report":[]}, {"report":{"status":"ok","collector":"other"}},
                      {"report":{"status":"ok","collector":"chat","created":True}},
                      {"report":{"status":"ok","collector":"chat","created":-1}},
                      {"report":{"status":"ok","collector":"chat","updated":"x"}}):
             self.assertEqual(summary(item)["status"], "error")
+
+    def test_parse_message_metadata_reply_recall_and_attachments(self):
+        reply_xml = (
+            "<msg><appmsg><type>57</type><title>好的，周四前发你</title>"
+            "<appattach><totallen>0</totallen><fileext/></appattach>"
+            "<refermsg><svrid>99887766</svrid><displayname>Alice</displayname>"
+            "<content>请把评审文档发一下</content></refermsg></appmsg></msg>"
+        )
+        rm = parse_message_metadata(reply_xml)
+        self.assertTrue(rm["is_reply"])
+        self.assertFalse(rm["recalled"])
+        self.assertEqual(rm["attachments"], [])
+        self.assertEqual(rm["reply_to_id"], "99887766")
+        self.assertEqual(rm["reply_to_sender"], "Alice")
+        self.assertNotIn("reply_to_preview", rm)
+
+        revoke_xml = '<sysmsg type="revokemsg"><revokemsg><newmsgid>112233</newmsgid><replacemsg>你撤回了一条消息</replacemsg></revokemsg></sysmsg>'
+        rv = parse_message_metadata(revoke_xml)
+        self.assertTrue(rv["recalled"])
+        self.assertEqual(rv["recalled_source_id"], "112233")
+        self.assertEqual(clean_message(revoke_xml), "")
+
+        plain_rv = parse_message_metadata("“Alice”撤回了一条消息")
+        self.assertTrue(plain_rv["recalled"])
+        self.assertEqual(plain_rv["recall_actor"], "Alice")
+
+        file_xml = (
+            "<msg><appmsg><type>6</type><title>folder/spec_v3.pdf</title>"
+            "<appattach><totallen>2457600</totallen><fileext>pdf</fileext></appattach></appmsg></msg>"
+        )
+        fm = parse_message_metadata(file_xml)
+        self.assertEqual(len(fm["attachments"]), 1)
+        self.assertEqual(fm["attachments"][0]["name"], "spec_v3.pdf")
+        self.assertEqual(fm["attachments"][0]["ext"], "pdf")
+        self.assertEqual(fm["attachments"][0]["byte_size"], 2457600)
+
+        # End-to-end integration: normalize_export_message & CLI `--normalize-export` wiring
+        norm = normalize_export_message(reply_xml)
+        self.assertEqual(norm["text"], "好的，周四前发你")
+        self.assertTrue(norm["is_reply"])
+        self.assertEqual(norm["reply_to_id"], "99887766")
+        self.assertEqual(norm["attachments"], [])
+
+        script_path = Path(__file__).resolve().parent / "sync_inbox.py"
+        proc = subprocess.run(
+            [sys.executable, str(script_path), "--normalize-export"],
+            input=file_xml.encode("utf-8"),
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        cli_out = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(cli_out["text"], "folder/spec_v3.pdf")
+        self.assertEqual(cli_out["attachments"][0]["name"], "spec_v3.pdf")
+        self.assertEqual(cli_out["attachments"][0]["byte_size"], 2457600)

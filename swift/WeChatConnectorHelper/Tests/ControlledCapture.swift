@@ -176,6 +176,109 @@ struct ControlledCapture {
         let banner = notif.bannerEvent(lines: ["微信", title, "APPLE ALPHA"], policy: policy)!
         check(notif.bannerEvent(lines: ["微信，ORCHARD ROOM，APPLE ALPHA"], policy: policy) != nil)
 
+        // Verify recall, quoted reply, attachment metadata, ordering, content_hash, watchdog & health tracker
+        check(((events[0]["provenance"] as? [String: String])?["content_hash"])?.count == 16, "content_hash")
+        check(((events[1]["context"] as? [String: Any])?["previous_source_id"] as? String) == source(events[0]), "chain")
+        check(((events[0]["context"] as? [String: Any])?["recalled"] as? Bool) == false, "recalled default")
+        let recallBanner = notif.bannerEvent(lines: ["微信", title, "\"Peer\"撤回了一条消息"], policy: policy)
+        check(((recallBanner?["context"] as? [String: Any])?["recalled"] as? Bool) == true, "notif recall")
+        let fileBanner = notif.bannerEvent(lines: ["微信", title, "[文件] brief_v2.pdf 1.2 MB"], policy: policy)
+        let fAtts = (fileBanner?["context"] as? [String: Any])?["attachments"] as? [[String: Any]]
+        check(fAtts?.first?["name"] as? String == "brief_v2.pdf", "notif attachment")
+        let quoteParsed = WeChatRichContext.parseQuotedReply("「Peer：周五前发我」\n好的，没问题")
+        check(quoteParsed?.sender == "Peer" && quoteParsed?.preview == "周五前发我", "quote parse")
+        let healthFile = root.appendingPathComponent("state/daemon_health.json")
+        let tracker = DaemonHealthTracker(healthURL: healthFile)
+        let (hSnap, hLog) = tracker.updatePermissions(screenCapture: false, accessibility: false, paused: false)
+        tracker.flushSync()
+        check(hSnap.status == "permission_required" && hLog != nil && fm.fileExists(atPath: healthFile.path), "health")
+        for _ in 0..<3 { tracker.recordDeliveryFailure(code: "http_503") }
+        _ = tracker.updatePermissions(screenCapture: true, accessibility: true, paused: false)
+        check(tracker.snapshot().status == "degraded", "degraded on 3 failures")
+        tracker.recordDeliveryOk()
+        check(tracker.snapshot().status == "ok" && tracker.snapshot().consecutiveDeliveryFailures == 0, "delivery recovery")
+        let timedSensor = NativeWeChatOCRSensor(engine: EngineManager(dataDir: root, baseURL: engine.baseURL, health: tracker), isPaused: paused, onCaptureSummary: { _, _ in })
+        // Verify unaccepted pass calling interrupt() clears inFlight immediately (no 18s wedge!)
+        await timedSensor.runLifecycleProbeForTesting {}
+        check(!timedSensor.isCaptureInFlight, "interrupt must not wedge inFlight")
+        timedSensor.inFlightWatchdogSeconds = 2.0
+        timedSensor.simulateInFlightForTesting(startedAt: 10.0)
+        check(!timedSensor.recoverStaleInFlightIfNeeded(now: 11.0), "watchdog not yet")
+        check(timedSensor.recoverStaleInFlightIfNeeded(now: 13.0) && !timedSensor.isCaptureInFlight, "watchdog reset")
+        // Verify left-aligned / green user bubble mentioning recall text is NOT misclassified as system recall notice
+        let nonRecallObs = [
+            NativeWeChatOCRSensor.ObsItem(text: "Alice撤回了一条消息", x: 0.72, y: 0.60, w: 0.22, h: 0.02, confidence: 0.85, isGreen: true),
+            NativeWeChatOCRSensor.ObsItem(text: "你撤回了一条消息", x: 0.42, y: 0.45, w: 0.16, h: 0.02, confidence: 0.85, isGreen: false),
+        ]
+        let recallMix = timedSensor.buildEvents(observations: nonRecallObs, paneLeft: 0.0, overrideTitle: title, policy: policy, window: 9)?.1 ?? []
+        check(recallMix.count == 2, "recall mix count")
+        check(((recallMix[0]["context"] as? [String: Any])?["recalled"] as? Bool) == false, "green bubble not recall")
+        check(((recallMix[1]["context"] as? [String: Any])?["recalled"] as? Bool) == true, "centered notice is recall")
+        var didTimeout = false
+        do {
+            let _: Int = try await AsyncTimeout.run(seconds: 0.06, stage: "probe") {
+                try await Task.sleep(nanoseconds: 3_000_000_000)
+                return 1
+            }
+        } catch let e as CaptureTimeoutError {
+            didTimeout = (e.stage == "probe")
+        }
+        check(didTimeout, "async timeout")
+        // Verify watchdog default exceeds two 12s capture timeouts + processing headroom
+        let defaultSensor = NativeWeChatOCRSensor(engine: engine, isPaused: paused, onCaptureSummary: { _, _ in })
+        check(defaultSensor.inFlightWatchdogSeconds >= defaultSensor.captureTimeoutSeconds * 2.0 + 6.0, "watchdog >= 30s")
+
+        // Stress test AsyncTimeout.run under 250 rapid completions (200 sequential + 50 concurrent): MUST be 0/250 false cancellations
+        var falseCancelSeq = 0
+        for i in 0..<200 {
+            do {
+                let got: Int = try await AsyncTimeout.run(seconds: 1.0, stage: "fast_seq") { i * 3 + 1 }
+                if got != i * 3 + 1 { falseCancelSeq += 1 }
+            } catch {
+                falseCancelSeq += 1
+            }
+        }
+        check(falseCancelSeq == 0, "async timeout sequential fast stress: \(falseCancelSeq)/200 failed")
+
+        let falseCancelConcurrent = await withTaskGroup(of: Bool.self, returning: Int.self) { group in
+            for i in 0..<50 {
+                group.addTask {
+                    do {
+                        let got: Int = try await AsyncTimeout.run(seconds: 1.0, stage: "fast_par") { i + 100 }
+                        return got == i + 100
+                    } catch {
+                        return false
+                    }
+                }
+            }
+            var failures = 0
+            for await ok in group {
+                if !ok { failures += 1 }
+            }
+            return failures
+        }
+        check(falseCancelConcurrent == 0, "async timeout concurrent fast stress: \(falseCancelConcurrent)/50 failed")
+
+        // Verify parent Task cancellation propagates immediately (well before 5s timeout)
+        let cancelStart = Date()
+        let cancelParent = Task<Bool, Never> {
+            do {
+                let _: Int = try await AsyncTimeout.run(seconds: 5.0, stage: "cancel_probe") {
+                    try await Task.sleep(nanoseconds: 10_000_000_000)
+                    return 1
+                }
+                return false
+            } catch is CancellationError {
+                return true
+            } catch {
+                return false
+            }
+        }
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        cancelParent.cancel()
+        let cancelledCleanly = await cancelParent.value
+        check(cancelledCleanly && Date().timeIntervalSince(cancelStart) < 1.0, "parent cancellation")
+
         if endpoint != nil {
             // Loopback harness injects a 503, a redirect and an incomplete acknowledgement before accepting.
             check(await engine.ingestBatch(events, while: { false }) == nil)

@@ -4,6 +4,25 @@ import XCTest
 
 /// Synthetic Vision observations and AX fields only. Never start a sensor or send a batch.
 final class CaptureTextTests: XCTestCase {
+    func testOnlyConsistentIntegerBatchReceiptAdvancesDedup() throws {
+        let valid: [String: Any] = ["created": 1, "existing": 1, "updated": 0, "submitted": 2,
+                                    "ok": true, "status": "ok", "errors": [], "failed": 0]
+        XCTAssertEqual(EngineManager.acknowledged(valid, expected: 2), 1)
+        let bad: [[String: Any]] = [
+            ["created": true], ["created": 1.0], ["created": -1], ["ok": false], ["ok": 1],
+            ["status": "partial"], ["errors": ["fixture"]], ["error": "failed"],
+            ["submitted": 1], ["accepted": 0], ["accepted": 2.0],
+            ["rejected": 1], ["failed": 1], ["dropped": 1], ["spooled": 1],
+        ]
+        for patch in bad {
+            let receipt = valid.merging(patch) { _, new in new }
+            XCTAssertNil(EngineManager.acknowledged(receipt, expected: 2), String(describing: patch.keys))
+        }
+        let raw = Data(#"{"created":1.0,"existing":1}"#.utf8)
+        let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+        XCTAssertNil(EngineManager.acknowledged(parsed, expected: 2))
+    }
+
     private typealias Item = NativeWeChatOCRSensor.ObsItem
     private typealias Event = [String: Any]
     private let engine = EngineManager(dataDir: FileManager.default.temporaryDirectory,
@@ -287,5 +306,118 @@ final class CaptureTextTests: XCTestCase {
         )).1
         let darkGreenTexts = darkGreenEvents.compactMap { ($0["content"] as? [String: String])?["text"] }
         XCTAssertEqual(darkGreenTexts, ["DGREEN ONE", "DGREEN TWO", "DGREEN WRAP ONE\nDGREEN WRAP TWO"])
+    }
+
+    func testOCRRecallReplyAttachmentOrderingAndContentHash() throws {
+        let obs = [
+            item("请帮我周五前发一下 proposal_v2.pdf 2.4 MB", x: 0.1, y: 0.78),
+            Item(text: "「Peer：请帮我周五前发一下 proposal_v2.pdf」", x: 0.55, y: 0.66, w: 0.35, h: 0.02, confidence: 0.85, isGreen: true),
+            Item(text: "好的，我来整理后发你", x: 0.55, y: 0.635, w: 0.30, h: 0.02, confidence: 0.85, isGreen: true),
+            item("你撤回了一条消息", x: 0.38, y: 0.48),
+        ]
+        let evs = events(obs)
+        XCTAssertEqual(evs.count, 3)
+
+        // 1. Request with attachment metadata & deadline hint
+        let firstCtx = try XCTUnwrap(evs[0]["context"] as? Event)
+        XCTAssertEqual(firstCtx["message_seq"] as? Int, 0)
+        XCTAssertEqual(firstCtx["recalled"] as? Bool, false)
+        XCTAssertEqual(firstCtx["commitment_stage"] as? String, "request")
+        let atts = try XCTUnwrap(firstCtx["attachments"] as? [[String: Any]])
+        XCTAssertEqual(atts.first?["name"] as? String, "proposal_v2.pdf")
+        XCTAssertEqual(atts.first?["ext"] as? String, "pdf")
+        let deadlines = try XCTUnwrap(firstCtx["deadline_hints"] as? [String])
+        XCTAssertTrue(deadlines.contains(where: { $0.contains("周五") }))
+
+        // 2. Quoted reply chained via previous_source_id & thread_id
+        let secondCtx = try XCTUnwrap(evs[1]["context"] as? Event)
+        let firstSid = try XCTUnwrap((evs[0]["provenance"] as? [String: String])?["source_id"])
+        XCTAssertEqual(secondCtx["previous_source_id"] as? String, firstSid)
+        XCTAssertEqual(secondCtx["thread_id"] as? String, firstCtx["thread_id"] as? String)
+        XCTAssertEqual(secondCtx["is_reply"] as? Bool, true)
+        XCTAssertEqual(secondCtx["reply_to_sender"] as? String, "Peer")
+        XCTAssertEqual(secondCtx["commitment_stage"] as? String, "promise")
+        let chash = try XCTUnwrap((evs[1]["provenance"] as? [String: String])?["content_hash"])
+        XCTAssertEqual(chash.count, 16)
+
+        // 3. Recall notice flagged explicitly
+        let thirdCtx = try XCTUnwrap(evs[2]["context"] as? Event)
+        XCTAssertEqual(thirdCtx["recalled"] as? Bool, true)
+        XCTAssertEqual(thirdCtx["message_state"] as? String, "recalled")
+        XCTAssertEqual(thirdCtx["recall_actor"] as? String, "self")
+    }
+
+    func testNotificationRecallAndAttachmentMetadata() throws {
+        let recallEv = try XCTUnwrap(notif.bannerEvent(lines: ["微信", room, "\"Alice\"撤回了一条消息"], policy: policy))
+        let rCtx = try XCTUnwrap(recallEv["context"] as? Event)
+        XCTAssertEqual(rCtx["recalled"] as? Bool, true)
+        XCTAssertEqual(rCtx["recall_actor"] as? String, "Alice")
+
+        let fileEv = try XCTUnwrap(notif.bannerEvent(lines: ["微信", room, "[文件] release_plan.xlsx 480 KB"], policy: policy))
+        let fCtx = try XCTUnwrap(fileEv["context"] as? Event)
+        let atts = try XCTUnwrap(fCtx["attachments"] as? [[String: Any]])
+        XCTAssertEqual(atts.first?["name"] as? String, "release_plan.xlsx")
+        XCTAssertEqual(atts.first?["size_text"] as? String, "480 KB")
+        XCTAssertEqual(((fileEv["provenance"] as? [String: String])?["content_hash"])?.count, 16)
+    }
+
+    func testOCRWatchdogAndAsyncTimeoutAndHealthTracker() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("wx-health-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let healthURL = tmpDir.appendingPathComponent("daemon_health.json")
+        let tracker = DaemonHealthTracker(healthURL: healthURL)
+        let localEngine = EngineManager(dataDir: tmpDir, baseURL: URL(string: "http://127.0.0.1:8765")!, health: tracker)
+        let sensor = NativeWeChatOCRSensor(engine: localEngine, isPaused: { false }, onCaptureSummary: { _, _ in })
+        sensor.inFlightWatchdogSeconds = 5.0
+
+        // 1. Permission-denied state surfaces explicitly without PII
+        let (snapDenied, logLine) = tracker.updatePermissions(screenCapture: false, accessibility: false, paused: false)
+        tracker.flushSync()
+        XCTAssertEqual(snapDenied.status, "permission_required")
+        XCTAssertEqual(snapDenied.lastErrorCode, "tcc_screen_and_accessibility_denied")
+        XCTAssertNotNil(logLine)
+        let persisted = try JSONSerialization.jsonObject(with: Data(contentsOf: healthURL)) as? [String: Any]
+        XCTAssertEqual(persisted?["status"] as? String, "permission_required")
+
+        // 2. Unaccepted pass interrupt clears inFlight immediately (no 18s wedge)
+        await sensor.runLifecycleProbeForTesting {}
+        XCTAssertFalse(sensor.isCaptureInFlight)
+
+        // 3. Watchdog resets stuck inFlight task cleanly
+        sensor.simulateInFlightForTesting(startedAt: 100.0)
+        XCTAssertTrue(sensor.isCaptureInFlight)
+        XCTAssertFalse(sensor.recoverStaleInFlightIfNeeded(now: 103.0))
+        XCTAssertTrue(sensor.recoverStaleInFlightIfNeeded(now: 106.0))
+        XCTAssertFalse(sensor.isCaptureInFlight)
+        XCTAssertEqual(tracker.snapshot().ocrWatchdogResets, 1)
+
+        // 4. AsyncTimeout rapid-return stress (200 sequential + 50 concurrent -> 0 false cancellations)
+        for i in 0..<200 {
+            let val: Int = try await AsyncTimeout.run(seconds: 1.0, stage: "fast") { i }
+            XCTAssertEqual(val, i)
+        }
+        let concurrentOk = await withTaskGroup(of: Bool.self, returning: Bool.self) { group in
+            for i in 0..<50 {
+                group.addTask {
+                    (try? await AsyncTimeout.run(seconds: 1.0, stage: "fast_par") { i }) == i
+                }
+            }
+            var allOk = true
+            for await ok in group { if !ok { allOk = false } }
+            return allOk
+        }
+        XCTAssertTrue(concurrentOk)
+
+        // 5. AsyncTimeout unblocks stalled async work cleanly
+        do {
+            let _: Int = try await AsyncTimeout.run(seconds: 0.08, stage: "test_hang") {
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                return 42
+            }
+            XCTFail("Expected CaptureTimeoutError")
+        } catch let err as CaptureTimeoutError {
+            XCTAssertEqual(err.stage, "test_hang")
+        }
     }
 }
