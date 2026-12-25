@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 struct ChatAmbientPolicy: Equatable {
@@ -162,80 +163,248 @@ struct ChatAmbientPolicy: Equatable {
             || allowSessions.contains(where: { Self.canonicalSessionKey(for: $0) == key })
     }
 
-    static func load(from dataDir: URL) -> ChatAmbientPolicy {
-        let url = dataDir.appendingPathComponent("inbox/chat/chat_allowlist.json")
-        let obj: [String: Any]
-        do {
-            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
-            guard attrs[.type] as? FileAttributeType == .typeRegular,
-                  (attrs[.size] as? NSNumber)?.intValue ?? Int.max <= 4 * 1024 * 1024,
-                  let decoded = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
-            else { throw CocoaError(.fileReadCorruptFile) }
-            for key in ["ambient_ocr_enabled", "ambient_notif_enabled", "ocr_capture_all_local_only",
-                        "notif_capture_all_local_only", "capture_moments_enabled", "capture_articles_enabled",
-                        "capture_favorites_enabled", "capture_channels_enabled", "capture_miniprogram_enabled",
-                        "articles_default_shareable"] where decoded[key] != nil {
-                guard let flag = decoded[key] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else {
-                    throw CocoaError(.fileReadCorruptFile)
+    static let canonicalConfigRelativePath = "plugin_configs/rawmemory-connector-wechat.json"
+    static let legacyConfigRelativePath = "inbox/chat/chat_allowlist.json"
+    private static let canonicalConfigComponents = ["plugin_configs", "rawmemory-connector-wechat.json"]
+    private static let legacyConfigComponents = ["inbox", "chat", "chat_allowlist.json"]
+    private static let maxConfigBytes = 4 * 1024 * 1024
+
+    static func canonicalConfigURL(in dataDir: URL) -> URL {
+        dataDir.appendingPathComponent(canonicalConfigRelativePath)
+    }
+
+    static func legacyConfigURL(in dataDir: URL) -> URL {
+        dataDir.appendingPathComponent(legacyConfigRelativePath)
+    }
+
+    static func failClosed() -> ChatAmbientPolicy {
+        var disabled = ChatAmbientPolicy()
+        disabled.ambientOcrEnabled = false
+        disabled.ocrCaptureAllLocalOnly = false
+        disabled.ambientNotifEnabled = false
+        disabled.notifCaptureAllLocalOnly = false
+        disabled.captureMomentsEnabled = false
+        disabled.captureArticlesEnabled = false
+        disabled.articlesDefaultShareable = false
+        disabled.captureFavoritesEnabled = false
+        disabled.captureChannelsEnabled = false
+        disabled.captureMiniProgramEnabled = false
+        disabled.defaultAllowedTier = "local_only"
+        return disabled
+    }
+
+    private enum ConfigPathStatus {
+        case missing
+        case regularFile(URL)
+        case unsafe
+    }
+
+    private enum MigrationOutcome {
+        case migrated
+        case alreadyExists
+        case unsafe
+        case skipped
+    }
+
+    private static func inspectRelativeFile(in dataDir: URL, components: [String]) -> ConfigPathStatus {
+        var cur = dataDir
+        for (index, part) in components.enumerated() {
+            cur = cur.appendingPathComponent(part)
+            var st = stat()
+            if lstat(cur.path, &st) != 0 {
+                return errno == ENOENT ? .missing : .unsafe
+            }
+            let fileType = st.st_mode & S_IFMT
+            if fileType == S_IFLNK {
+                return .unsafe
+            }
+            if index < components.count - 1 {
+                if fileType != S_IFDIR {
+                    return .unsafe
                 }
+            } else {
+                if fileType != S_IFREG || st.st_size < 0 || st.st_size > maxConfigBytes {
+                    return .unsafe
+                }
+                return .regularFile(cur)
             }
-            for key in ["allow_sessions", "ambient_watch_titles", "ambient_exclude_titles", "self_names", "watch_dirs"] where decoded[key] != nil {
-                guard decoded[key] is [String] else { throw CocoaError(.fileReadCorruptFile) }
+        }
+        return .unsafe
+    }
+
+    private static func readRegularFileSafely(at url: URL) -> Data? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= maxConfigBytes
+        else { return nil }
+        var data = Data()
+        data.reserveCapacity(min(Int(st.st_size), maxConfigBytes))
+        var buf = [UInt8](repeating: 0, count: 16384)
+        while true {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n > 0 {
+                if data.count + n > maxConfigBytes { return nil }
+                data.append(buf, count: n)
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
             }
-            for key in ["session_tiers", "session_aliases", "session_display_names", "project_map"] where decoded[key] != nil {
-                guard decoded[key] is [String: String] else { throw CocoaError(.fileReadCorruptFile) }
+        }
+        return data
+    }
+
+    private static func parseValidatedPolicy(from data: Data) -> ChatAmbientPolicy? {
+        guard let decoded = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let boolKeys = [
+            "ambient_ocr_enabled", "ambient_notif_enabled", "ocr_capture_all_local_only",
+            "notif_capture_all_local_only", "enable_clipboard_bridge", "capture_moments_enabled",
+            "capture_articles_enabled", "capture_favorites_enabled", "capture_channels_enabled",
+            "capture_miniprogram_enabled", "articles_default_shareable",
+        ]
+        for key in boolKeys where decoded[key] != nil {
+            guard let flag = decoded[key] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else {
+                return nil
             }
-            let tiers = ["shareable", "local_only", "redacted"]
-            if let value = decoded["default_allowed_tier"], !tiers.contains(value as? String ?? "") {
-                throw CocoaError(.fileReadCorruptFile)
-            }
-            if let custom = decoded["session_tiers"] as? [String: String], !custom.values.allSatisfy(tiers.contains) {
-                throw CocoaError(.fileReadCorruptFile)
-            }
-            obj = decoded
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            return ChatAmbientPolicy()
-        } catch {
-            var disabled = ChatAmbientPolicy()
-            disabled.ambientOcrEnabled = false
-            disabled.ambientNotifEnabled = false
-            disabled.captureMomentsEnabled = false
-            disabled.captureArticlesEnabled = false
-            disabled.captureFavoritesEnabled = false
-            disabled.captureChannelsEnabled = false
-            disabled.captureMiniProgramEnabled = false
-            return disabled
+        }
+        let listKeys = ["allow_sessions", "ambient_watch_titles", "ambient_exclude_titles", "self_names", "watch_dirs"]
+        for key in listKeys where decoded[key] != nil {
+            guard decoded[key] is [String] else { return nil }
+        }
+        let dictKeys = ["session_tiers", "session_aliases", "session_display_names", "project_map"]
+        for key in dictKeys where decoded[key] != nil {
+            guard decoded[key] is [String: String] else { return nil }
+        }
+        let tiers = ["shareable", "local_only", "redacted"]
+        if let value = decoded["default_allowed_tier"], !tiers.contains(value as? String ?? "") {
+            return nil
+        }
+        if let custom = decoded["session_tiers"] as? [String: String], !custom.values.allSatisfy(tiers.contains) {
+            return nil
         }
         var p = ChatAmbientPolicy()
-        p.ambientOcrEnabled = (obj["ambient_ocr_enabled"] as? Bool) ?? true
-        p.ocrCaptureAllLocalOnly = (obj["ocr_capture_all_local_only"] as? Bool) ?? false
-        p.ambientNotifEnabled = (obj["ambient_notif_enabled"] as? Bool) ?? true
-        p.notifCaptureAllLocalOnly = (obj["notif_capture_all_local_only"] as? Bool) ?? false
-        p.captureMomentsEnabled = (obj["capture_moments_enabled"] as? Bool) ?? true
-        p.captureArticlesEnabled = (obj["capture_articles_enabled"] as? Bool) ?? true
-        p.articlesDefaultShareable = (obj["articles_default_shareable"] as? Bool) ?? false
-        p.captureFavoritesEnabled = (obj["capture_favorites_enabled"] as? Bool) ?? true
-        p.captureChannelsEnabled = (obj["capture_channels_enabled"] as? Bool) ?? false
-        p.captureMiniProgramEnabled = (obj["capture_miniprogram_enabled"] as? Bool) ?? false
-        p.defaultAllowedTier = (obj["default_allowed_tier"] as? String) ?? "shareable"
-        if let arr = obj["allow_sessions"] as? [String] {
+        p.ambientOcrEnabled = (decoded["ambient_ocr_enabled"] as? Bool) ?? true
+        p.ocrCaptureAllLocalOnly = (decoded["ocr_capture_all_local_only"] as? Bool) ?? false
+        p.ambientNotifEnabled = (decoded["ambient_notif_enabled"] as? Bool) ?? true
+        p.notifCaptureAllLocalOnly = (decoded["notif_capture_all_local_only"] as? Bool) ?? false
+        p.captureMomentsEnabled = (decoded["capture_moments_enabled"] as? Bool) ?? true
+        p.captureArticlesEnabled = (decoded["capture_articles_enabled"] as? Bool) ?? true
+        p.articlesDefaultShareable = (decoded["articles_default_shareable"] as? Bool) ?? false
+        p.captureFavoritesEnabled = (decoded["capture_favorites_enabled"] as? Bool) ?? true
+        p.captureChannelsEnabled = (decoded["capture_channels_enabled"] as? Bool) ?? false
+        p.captureMiniProgramEnabled = (decoded["capture_miniprogram_enabled"] as? Bool) ?? false
+        p.defaultAllowedTier = (decoded["default_allowed_tier"] as? String) ?? "shareable"
+        if let arr = decoded["allow_sessions"] as? [String] {
             p.allowSessions = Set(arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
         }
-        if let arr = obj["ambient_watch_titles"] as? [String] {
+        if let arr = decoded["ambient_watch_titles"] as? [String] {
             p.rawWatchTitles = arr
             p.ambientWatchTitles = Set(arr.map { canonicalSessionKey(for: $0) }.filter { !$0.isEmpty })
         }
-        if let arr = obj["ambient_exclude_titles"] as? [String] {
+        if let arr = decoded["ambient_exclude_titles"] as? [String] {
             p.rawExcludeTitles = arr
             p.ambientExcludeTitles = Set(arr.map { canonicalSessionKey(for: $0) }.filter { !$0.isEmpty })
         }
-        if let arr = obj["self_names"] as? [String] { p.selfNames = arr }
-        if let arr = obj["watch_dirs"] as? [String] { p.watchDirs = arr }
-        if let dict = obj["project_map"] as? [String: String] { p.projectMap = dict }
-        if let dict = obj["session_tiers"] as? [String: String] { p.sessionTiers = dict }
-        if let dict = obj["session_aliases"] as? [String: String] { p.sessionAliases = dict }
-        if let dict = obj["session_display_names"] as? [String: String] { p.sessionDisplayNames = dict }
+        if let arr = decoded["self_names"] as? [String] { p.selfNames = arr }
+        if let arr = decoded["watch_dirs"] as? [String] { p.watchDirs = arr }
+        if let dict = decoded["project_map"] as? [String: String] { p.projectMap = dict }
+        if let dict = decoded["session_tiers"] as? [String: String] { p.sessionTiers = dict }
+        if let dict = decoded["session_aliases"] as? [String: String] { p.sessionAliases = dict }
+        if let dict = decoded["session_display_names"] as? [String: String] { p.sessionDisplayNames = dict }
         return p
+    }
+
+    private static func atomicMigrateIfAbsent(data: Data, in dataDir: URL) -> MigrationOutcome {
+        let configDir = dataDir.appendingPathComponent("plugin_configs")
+        var st = stat()
+        if lstat(configDir.path, &st) != 0 {
+            if errno != ENOENT { return .unsafe }
+            if Darwin.mkdir(configDir.path, mode_t(0o700)) != 0 && errno != EEXIST {
+                return .skipped
+            }
+            if lstat(configDir.path, &st) != 0 { return .unsafe }
+        }
+        let dirType = st.st_mode & S_IFMT
+        if dirType == S_IFLNK || dirType != S_IFDIR {
+            return .unsafe
+        }
+        let canonical = canonicalConfigURL(in: dataDir)
+        let tmpURL = configDir.appendingPathComponent(".\(canonical.lastPathComponent).\(UUID().uuidString).tmp")
+        let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { return .skipped }
+        defer { _ = Darwin.unlink(tmpURL.path) }
+        var writeOk = true
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var written = 0
+            while written < rawBuf.count {
+                let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    writeOk = false
+                    break
+                }
+            }
+        }
+        _ = Darwin.fchmod(fd, mode_t(0o600))
+        let synced = writeOk && (Darwin.fsync(fd) == 0)
+        let closed = Darwin.close(fd) == 0
+        guard synced && closed else { return .skipped }
+        if Darwin.link(tmpURL.path, canonical.path) == 0 {
+            return .migrated
+        }
+        if errno == EEXIST {
+            return .alreadyExists
+        }
+        return .skipped
+    }
+
+    static func load(from dataDir: URL, migrateLegacy: Bool = true) -> ChatAmbientPolicy {
+        switch inspectRelativeFile(in: dataDir, components: canonicalConfigComponents) {
+        case .unsafe:
+            return failClosed()
+        case .regularFile(let canonicalURL):
+            guard let data = readRegularFileSafely(at: canonicalURL),
+                  let policy = parseValidatedPolicy(from: data)
+            else { return failClosed() }
+            return policy
+        case .missing:
+            break
+        }
+
+        switch inspectRelativeFile(in: dataDir, components: legacyConfigComponents) {
+        case .missing:
+            return ChatAmbientPolicy()
+        case .unsafe:
+            return failClosed()
+        case .regularFile(let legacyURL):
+            guard let data = readRegularFileSafely(at: legacyURL),
+                  let policy = parseValidatedPolicy(from: data)
+            else { return failClosed() }
+            if migrateLegacy {
+                switch atomicMigrateIfAbsent(data: data, in: dataDir) {
+                case .migrated, .skipped:
+                    return policy
+                case .alreadyExists:
+                    return load(from: dataDir, migrateLegacy: false)
+                case .unsafe:
+                    return failClosed()
+                }
+            }
+            return policy
+        }
     }
 }
 

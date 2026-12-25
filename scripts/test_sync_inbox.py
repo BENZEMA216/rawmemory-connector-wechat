@@ -1,18 +1,30 @@
 """Synthetic export fields and privacy-safe delivery receipts."""
+from __future__ import annotations
+
 import codecs
 import json
+import os
+import stat
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 from sync_inbox import (
+    CANONICAL_CONFIG_RELPATH,
+    LEGACY_CONFIG_RELPATH,
+    MAX_CONFIG_BYTES,
     clean_message,
     decode_export,
+    default_plugin_config,
+    fail_closed_plugin_config,
+    load_plugin_config,
     normalize_export_message,
     parse_message_metadata,
     sanitize_text,
     summary,
+    validate_plugin_config,
 )
 
 
@@ -240,3 +252,248 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(cli_out["text"], "folder/spec_v3.pdf")
         self.assertEqual(cli_out["attachments"][0]["name"], "spec_v3.pdf")
         self.assertEqual(cli_out["attachments"][0]["byte_size"], 2457600)
+
+
+class ConfigMigrationTests(unittest.TestCase):
+    def _assert_fail_closed(self, cfg: dict) -> None:
+        self.assertEqual(cfg, fail_closed_plugin_config())
+        self.assertEqual(cfg["allow_sessions"], [])
+        self.assertEqual(cfg["ambient_watch_titles"], [])
+        self.assertEqual(cfg["default_allowed_tier"], "local_only")
+        for flag in (
+            "ambient_ocr_enabled",
+            "ocr_capture_all_local_only",
+            "ambient_notif_enabled",
+            "notif_capture_all_local_only",
+            "capture_moments_enabled",
+            "capture_articles_enabled",
+            "articles_default_shareable",
+            "capture_favorites_enabled",
+            "capture_channels_enabled",
+            "capture_miniprogram_enabled",
+        ):
+            self.assertFalse(cfg[flag], flag)
+
+    def test_fresh_install_returns_defaults_without_creating_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = load_plugin_config(root)
+            self.assertEqual(cfg, default_plugin_config())
+            self.assertFalse((root / CANONICAL_CONFIG_RELPATH).exists())
+            self.assertFalse((root / LEGACY_CONFIG_RELPATH).exists())
+
+    def test_canonical_path_loaded_and_preferred_over_legacy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            canonical = root / CANONICAL_CONFIG_RELPATH
+            legacy = root / LEGACY_CONFIG_RELPATH
+            canonical.parent.mkdir(parents=True)
+            legacy.parent.mkdir(parents=True)
+            canonical_payload = {
+                "ambient_ocr_enabled": True,
+                "ocr_capture_all_local_only": False,
+                "ambient_watch_titles": ["Canonical Room"],
+                "allow_sessions": ["wx_amb_canon"],
+                "default_allowed_tier": "redacted",
+                "session_tiers": {"wx_amb_canon": "shareable"},
+                "project_map": {"wx_amb_canon": "proj-alpha"},
+            }
+            legacy_payload = {
+                "ambient_ocr_enabled": False,
+                "ocr_capture_all_local_only": True,
+                "ambient_watch_titles": ["Legacy Room"],
+                "allow_sessions": ["wx_amb_legacy"],
+            }
+            canonical.write_text(json.dumps(canonical_payload), encoding="utf-8")
+            legacy.write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+            cfg = load_plugin_config(root)
+            self.assertEqual(cfg["ambient_watch_titles"], ["Canonical Room"])
+            self.assertEqual(cfg["allow_sessions"], ["wx_amb_canon"])
+            self.assertEqual(cfg["default_allowed_tier"], "redacted")
+            self.assertEqual(cfg["session_tiers"], {"wx_amb_canon": "shareable"})
+            self.assertEqual(cfg["project_map"], {"wx_amb_canon": "proj-alpha"})
+            self.assertTrue(cfg["ambient_ocr_enabled"])
+            self.assertFalse(cfg["ocr_capture_all_local_only"])
+            # Neither file is clobbered.
+            self.assertEqual(json.loads(canonical.read_text(encoding="utf-8")), canonical_payload)
+            self.assertEqual(json.loads(legacy.read_text(encoding="utf-8")), legacy_payload)
+
+    def test_legacy_config_migrates_atomically_without_removing_legacy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            canonical = root / CANONICAL_CONFIG_RELPATH
+            legacy = root / LEGACY_CONFIG_RELPATH
+            legacy.parent.mkdir(parents=True)
+            legacy_raw = json.dumps(
+                {
+                    "ambient_ocr_enabled": True,
+                    "ambient_notif_enabled": False,
+                    "ambient_watch_titles": ["Orchard Room"],
+                    "ambient_exclude_titles": ["Noise Room"],
+                    "allow_sessions": ["wx_amb_111111111111"],
+                    "session_tiers": {"wx_amb_111111111111": "redacted"},
+                    "session_aliases": {"wx_amb_old": "wx_amb_111111111111"},
+                    "session_display_names": {"wx_amb_111111111111": "Orchard"},
+                    "watch_dirs": ["~/Exports"],
+                },
+                ensure_ascii=False,
+            )
+            legacy.write_text(legacy_raw, encoding="utf-8")
+
+            cfg = load_plugin_config(root)
+            self.assertEqual(cfg["ambient_watch_titles"], ["Orchard Room"])
+            self.assertEqual(cfg["ambient_exclude_titles"], ["Noise Room"])
+            self.assertEqual(cfg["allow_sessions"], ["wx_amb_111111111111"])
+            self.assertFalse(cfg["ambient_notif_enabled"])
+            self.assertTrue(canonical.is_file())
+            self.assertFalse(canonical.is_symlink())
+            self.assertEqual(canonical.read_text(encoding="utf-8"), legacy_raw)
+            self.assertEqual(stat.S_IMODE(canonical.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(canonical.parent.stat().st_mode), 0o700)
+            # Legacy file remains untouched for backward compatibility.
+            self.assertTrue(legacy.is_file())
+            self.assertEqual(legacy.read_text(encoding="utf-8"), legacy_raw)
+            # No leftover temp files in plugin_configs/.
+            self.assertEqual(list(canonical.parent.iterdir()), [canonical])
+
+            # Editing legacy after migration does NOT override canonical.
+            legacy.write_text(json.dumps({"allow_sessions": ["wx_amb_override"]}), encoding="utf-8")
+            reloaded = load_plugin_config(root)
+            self.assertEqual(reloaded["allow_sessions"], ["wx_amb_111111111111"])
+
+    def test_malformed_and_non_list_allowlist_fail_closed_without_migration(self):
+        bad_payloads = [
+            "{",
+            "[]",
+            '"not-an-object"',
+            "123",
+            "null",
+            '{"allow_sessions": "wx_amb_1"}',
+            '{"allow_sessions": 42}',
+            '{"allow_sessions": true}',
+            '{"allow_sessions": null}',
+            '{"allow_sessions": {"wx_amb_1": true}}',
+            '{"allow_sessions": [1, 2]}',
+            '{"allow_sessions": ["wx_amb_1", 2]}',
+            '{"allow_sessions": [true]}',
+            '{"ambient_watch_titles": "Orchard Room"}',
+            '{"ambient_exclude_titles": {"bad": 1}}',
+            '{"self_names": 123}',
+            '{"watch_dirs": "/tmp/exports"}',
+            '{"ambient_ocr_enabled": 1}',
+            '{"ocr_capture_all_local_only": "true"}',
+            '{"default_allowed_tier": "public"}',
+            '{"default_allowed_tier": true}',
+            '{"session_tiers": {"a": "invalid"}}',
+            '{"session_tiers": {"a": false}}',
+            '{"project_map": ["not-a-dict"]}',
+            '{"session_aliases": {"a": 123}}',
+            '{"ambient_ocr_enabled": true, "extra": NaN}',
+        ]
+        for payload in bad_payloads:
+            with self.subTest(target="legacy", payload=payload):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    legacy = root / LEGACY_CONFIG_RELPATH
+                    legacy.parent.mkdir(parents=True)
+                    legacy.write_text(payload, encoding="utf-8")
+                    self._assert_fail_closed(load_plugin_config(root))
+                    # Must never create canonical from malformed legacy config.
+                    self.assertFalse((root / CANONICAL_CONFIG_RELPATH).exists())
+
+            with self.subTest(target="canonical", payload=payload):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    canonical = root / CANONICAL_CONFIG_RELPATH
+                    canonical.parent.mkdir(parents=True)
+                    canonical.write_text(payload, encoding="utf-8")
+                    self._assert_fail_closed(load_plugin_config(root))
+
+        self.assertFalse(validate_plugin_config(["not", "a", "dict"]))
+        self.assertFalse(validate_plugin_config({"allow_sessions": "string-not-list"}))
+
+    def test_corrupt_canonical_fails_closed_without_falling_back_to_valid_legacy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            canonical = root / CANONICAL_CONFIG_RELPATH
+            legacy = root / LEGACY_CONFIG_RELPATH
+            canonical.parent.mkdir(parents=True)
+            legacy.parent.mkdir(parents=True)
+            canonical.write_text('{"allow_sessions": "bad-non-list"}', encoding="utf-8")
+            legacy.write_text(
+                json.dumps({"allow_sessions": ["wx_amb_legacy"], "ocr_capture_all_local_only": True}),
+                encoding="utf-8",
+            )
+            self._assert_fail_closed(load_plugin_config(root))
+            # Corrupt canonical must NOT be overwritten by legacy.
+            self.assertEqual(canonical.read_text(encoding="utf-8"), '{"allow_sessions": "bad-non-list"}')
+
+    def test_symlinks_and_oversized_files_fail_closed_without_migration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside = base / "outside.json"
+            outside.write_text(json.dumps({"allow_sessions": ["wx_amb_secret"]}), encoding="utf-8")
+
+            # 1. Symlinked canonical file
+            root1 = base / "r1"
+            (root1 / "plugin_configs").mkdir(parents=True)
+            (root1 / CANONICAL_CONFIG_RELPATH).symlink_to(outside)
+            self._assert_fail_closed(load_plugin_config(root1))
+
+            # 2. Symlinked plugin_configs dir with valid legacy file -> fails closed, does NOT write outside
+            root2 = base / "r2"
+            outside_dir = base / "outside_dir"
+            outside_dir.mkdir()
+            root2.mkdir()
+            (root2 / "plugin_configs").symlink_to(outside_dir)
+            legacy2 = root2 / LEGACY_CONFIG_RELPATH
+            legacy2.parent.mkdir(parents=True)
+            legacy2.write_text(json.dumps({"allow_sessions": ["wx_amb_ok"]}), encoding="utf-8")
+            self._assert_fail_closed(load_plugin_config(root2))
+            self.assertEqual(list(outside_dir.iterdir()), [])
+
+            # 3. Symlinked legacy file
+            root3 = base / "r3"
+            (root3 / "inbox" / "chat").mkdir(parents=True)
+            (root3 / LEGACY_CONFIG_RELPATH).symlink_to(outside)
+            self._assert_fail_closed(load_plugin_config(root3))
+            self.assertFalse((root3 / CANONICAL_CONFIG_RELPATH).exists())
+
+            # 4. Symlinked legacy parent directory
+            root4 = base / "r4"
+            (root4 / "inbox").mkdir(parents=True)
+            outside_chat = base / "outside_chat"
+            outside_chat.mkdir()
+            (outside_chat / "chat_allowlist.json").write_text(
+                json.dumps({"allow_sessions": ["wx_amb_ok"]}), encoding="utf-8"
+            )
+            (root4 / "inbox" / "chat").symlink_to(outside_chat)
+            self._assert_fail_closed(load_plugin_config(root4))
+            self.assertFalse((root4 / CANONICAL_CONFIG_RELPATH).exists())
+
+            # 5. Oversized file (> 4 MiB)
+            root5 = base / "r5"
+            canonical5 = root5 / CANONICAL_CONFIG_RELPATH
+            canonical5.parent.mkdir(parents=True)
+            canonical5.write_bytes(b" " * (MAX_CONFIG_BYTES + 1))
+            self._assert_fail_closed(load_plugin_config(root5))
+
+    def test_manifest_conforms_strictly_to_plugin_configs_rule_without_legacy_exception(self):
+        manifest_path = Path(__file__).resolve().parent.parent / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], "0.4.7")
+        cfg = manifest["config_file"]
+        self.assertEqual(cfg, CANONICAL_CONFIG_RELPATH)
+        self.assertEqual(cfg, f"plugin_configs/{manifest['id']}.json")
+        # Mirror context-instrumentality-project's strict _check_config_file rule WITHOUT legacy allowlist.
+        self.assertNotIn("\x00", cfg)
+        self.assertNotIn("\\", cfg)
+        parts = cfg.split("/")
+        p = Path(cfg)
+        self.assertFalse(p.is_absolute())
+        self.assertFalse(any(part in {"", ".", ".."} for part in parts))
+        self.assertFalse(any(part in {"", ".", ".."} for part in p.parts))
+        self.assertGreaterEqual(len(parts), 2)
+        self.assertEqual(parts[0], "plugin_configs")
+        self.assertNotEqual(cfg, LEGACY_CONFIG_RELPATH)

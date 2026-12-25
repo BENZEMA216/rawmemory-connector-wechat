@@ -5,17 +5,290 @@ The sync action only receives a receipt. The Hub's chat collector owns file sele
 archive parsing and ingestion. Decode a file before parsing rows, then clean each
 message field separately so CSV delimiters, JSON escaping and paths are untouched.
 """
+from __future__ import annotations
+
 import argparse
 import codecs
+import errno
 import html
 import json
+import os
 import re
+import secrets
+import stat
 import sys
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from pathlib import Path
+
+CANONICAL_CONFIG_RELPATH = "plugin_configs/rawmemory-connector-wechat.json"
+LEGACY_CONFIG_RELPATH = "inbox/chat/chat_allowlist.json"
+_CANONICAL_CONFIG_PARTS = ("plugin_configs", "rawmemory-connector-wechat.json")
+_LEGACY_CONFIG_PARTS = ("inbox", "chat", "chat_allowlist.json")
+MAX_CONFIG_BYTES = 4 * 1024 * 1024
+_VALID_TIERS = frozenset({"local_only", "redacted", "shareable"})
+_BOOL_CONFIG_KEYS = (
+    "ambient_ocr_enabled",
+    "ocr_capture_all_local_only",
+    "ambient_notif_enabled",
+    "notif_capture_all_local_only",
+    "enable_clipboard_bridge",
+    "capture_moments_enabled",
+    "capture_articles_enabled",
+    "articles_default_shareable",
+    "capture_favorites_enabled",
+    "capture_channels_enabled",
+    "capture_miniprogram_enabled",
+)
+_LIST_CONFIG_KEYS = (
+    "allow_sessions",
+    "ambient_watch_titles",
+    "ambient_exclude_titles",
+    "self_names",
+    "watch_dirs",
+)
+_DICT_CONFIG_KEYS = (
+    "session_tiers",
+    "session_aliases",
+    "project_map",
+    "session_display_names",
+)
+
+
+def default_plugin_config() -> dict:
+    """Return fresh-install defaults aligned with manifest.json settings_schema."""
+    return {
+        "allow_sessions": [],
+        "default_allowed_tier": "shareable",
+        "session_tiers": {},
+        "project_map": {},
+        "self_names": [],
+        "watch_dirs": [],
+        "ambient_ocr_enabled": True,
+        "ocr_capture_all_local_only": False,
+        "ambient_notif_enabled": True,
+        "notif_capture_all_local_only": False,
+        "ambient_watch_titles": [],
+        "ambient_exclude_titles": [],
+        "capture_moments_enabled": True,
+        "capture_articles_enabled": True,
+        "articles_default_shareable": False,
+        "capture_favorites_enabled": True,
+        "capture_channels_enabled": False,
+        "capture_miniprogram_enabled": False,
+        "session_aliases": {},
+        "session_display_names": {},
+    }
+
+
+def fail_closed_plugin_config() -> dict:
+    """Return fail-closed defaults when config is malformed, non-list, or unsafe."""
+    cfg = default_plugin_config()
+    cfg["default_allowed_tier"] = "local_only"
+    for key in _BOOL_CONFIG_KEYS:
+        if key in cfg:
+            cfg[key] = False
+    return cfg
+
+
+def validate_plugin_config(data: object) -> bool:
+    """Strictly validate plugin config JSON object; reject non-list allowlists and bad types."""
+    if not isinstance(data, dict):
+        return False
+    if "default_allowed_tier" in data:
+        tier = data["default_allowed_tier"]
+        if not isinstance(tier, str) or tier not in _VALID_TIERS:
+            return False
+    for key in _BOOL_CONFIG_KEYS:
+        if key in data and type(data[key]) is not bool:
+            return False
+    for key in _LIST_CONFIG_KEYS:
+        if key in data:
+            val = data[key]
+            if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
+                return False
+    for key in _DICT_CONFIG_KEYS:
+        if key in data:
+            val = data[key]
+            if not isinstance(val, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in val.items()
+            ):
+                return False
+    if "session_tiers" in data:
+        if not all(v in _VALID_TIERS for v in data["session_tiers"].values()):
+            return False
+    return True
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"Unsupported JSON constant: {token}")
+
+
+def _inspect_relative_file(root: Path, parts: tuple[str, ...]) -> tuple[str, Path | None]:
+    cur = root
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError as exc:
+            return ("missing", None) if exc.errno == errno.ENOENT else ("unsafe", None)
+        mode = st.st_mode
+        if stat.S_ISLNK(mode):
+            return ("unsafe", None)
+        if idx < len(parts) - 1:
+            if not stat.S_ISDIR(mode):
+                return ("unsafe", None)
+        else:
+            if not stat.S_ISREG(mode) or st.st_size < 0 or st.st_size > MAX_CONFIG_BYTES:
+                return ("unsafe", None)
+            return ("file", cur)
+    return ("unsafe", None)
+
+
+def _read_regular_file_safely(path: Path) -> bytes | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size < 0 or st.st_size > MAX_CONFIG_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 16384)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_CONFIG_BYTES:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _normalize_plugin_config(data: dict) -> dict:
+    cfg = default_plugin_config()
+    cfg["default_allowed_tier"] = data.get("default_allowed_tier", "shareable")
+    for key in _BOOL_CONFIG_KEYS:
+        if key in cfg and key in data:
+            cfg[key] = data[key]
+    for key in _LIST_CONFIG_KEYS:
+        if key in data:
+            cfg[key] = [item.strip() for item in data[key] if item.strip()]
+    for key in _DICT_CONFIG_KEYS:
+        if key in data:
+            cfg[key] = {k.strip(): v.strip() for k, v in data[key].items() if k.strip() and v.strip()}
+    return cfg
+
+
+def _parse_validated_config(raw_bytes: bytes) -> dict | None:
+    try:
+        decoded = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not validate_plugin_config(decoded):
+        return None
+    return _normalize_plugin_config(decoded)
+
+
+def _atomic_migrate_if_absent(root: Path, raw_bytes: bytes) -> str:
+    config_dir = root / _CANONICAL_CONFIG_PARTS[0]
+    try:
+        st = os.lstat(config_dir)
+    except OSError as exc:
+        if exc.errno != errno.ENOENT:
+            return "unsafe"
+        try:
+            os.mkdir(config_dir, 0o700)
+        except FileExistsError:
+            pass
+        except OSError:
+            return "skipped"
+        try:
+            st = os.lstat(config_dir)
+        except OSError:
+            return "unsafe"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return "unsafe"
+
+    canonical = config_dir / _CANONICAL_CONFIG_PARTS[1]
+    tmp_path = config_dir / f".{canonical.name}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(tmp_path, flags, 0o600)
+    except OSError:
+        return "skipped"
+    try:
+        try:
+            view = memoryview(raw_bytes)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    return "skipped"
+                written += n
+            os.fchmod(fd, 0o600)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.link(tmp_path, canonical)
+            return "migrated"
+        except FileExistsError:
+            return "already_exists"
+        except OSError:
+            return "skipped"
+    except OSError:
+        return "skipped"
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def load_plugin_config(data_dir: Path | str, *, migrate: bool = True) -> dict:
+    """Load canonical plugin config with fail-closed backward-compatible legacy migration.
+
+    Prefers `plugin_configs/rawmemory-connector-wechat.json`. When absent and legacy
+    `inbox/chat/chat_allowlist.json` exists and passes strict schema validation, copies
+    it atomically to the canonical path without clobbering. Malformed or unsafe files
+    always fail closed without creating or overwriting config files.
+    """
+    root = Path(data_dir).expanduser()
+    status, path = _inspect_relative_file(root, _CANONICAL_CONFIG_PARTS)
+    if status == "unsafe":
+        return fail_closed_plugin_config()
+    if status == "file" and path is not None:
+        raw_bytes = _read_regular_file_safely(path)
+        parsed = _parse_validated_config(raw_bytes) if raw_bytes is not None else None
+        return parsed if parsed is not None else fail_closed_plugin_config()
+
+    legacy_status, legacy_path = _inspect_relative_file(root, _LEGACY_CONFIG_PARTS)
+    if legacy_status == "missing":
+        return default_plugin_config()
+    if legacy_status == "unsafe" or legacy_path is None:
+        return fail_closed_plugin_config()
+    raw_bytes = _read_regular_file_safely(legacy_path)
+    parsed = _parse_validated_config(raw_bytes) if raw_bytes is not None else None
+    if parsed is None or raw_bytes is None:
+        return fail_closed_plugin_config()
+    if migrate:
+        outcome = _atomic_migrate_if_absent(root, raw_bytes)
+        if outcome == "already_exists":
+            return load_plugin_config(root, migrate=False)
+        if outcome == "unsafe":
+            return fail_closed_plugin_config()
+    return parsed
 
 
 def decode_export(data: bytes) -> str:
@@ -310,6 +583,7 @@ def summary(payload):
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--endpoint", default="http://127.0.0.1:8765")
+    parser.add_argument("--data-dir", default=None)
     parser.add_argument(
         "--normalize-export",
         action="store_true",
@@ -336,6 +610,14 @@ def main() -> None:
         allowed = False
     if not allowed:
         parser.error("A loopback Workbench endpoint is required")
+    data_dir_arg = args.data_dir or os.environ.get("RAW_MEMORY_DATA_DIR")
+    if data_dir_arg:
+        try:
+            candidate_dir = Path(data_dir_arg).expanduser()
+            if candidate_dir.is_dir():
+                load_plugin_config(candidate_dir, migrate=True)
+        except OSError:
+            pass
     url = args.endpoint.rstrip("/") + "/api/channels/sync"
     req = urllib.request.Request(
         url,
