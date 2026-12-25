@@ -49,8 +49,9 @@ struct ControlledCapture {
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
         let pause = root.appendingPathComponent("privacy_pause.json")
-        let config = root.appendingPathComponent("inbox/chat/chat_allowlist.json")
-        try fm.createDirectory(at: config.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let legacyConfig = ChatAmbientPolicy.legacyConfigURL(in: root)
+        let canonicalConfig = ChatAmbientPolicy.canonicalConfigURL(in: root)
+        try fm.createDirectory(at: legacyConfig.deletingLastPathComponent(), withIntermediateDirectories: true)
         func write(_ s: String, _ url: URL) throws { try Data(s.utf8).write(to: url, options: .atomic) }
         check(!CaptureBoundary.paused(in: root), "absent pause file")
         try write(#"{"paused":true}"#, pause)
@@ -64,18 +65,21 @@ struct ControlledCapture {
         try write("{", pause)
         check(CaptureBoundary.paused(in: root))
         try fm.removeItem(at: pause)
-        try fm.createSymbolicLink(at: pause, withDestinationURL: config)
+        try fm.createSymbolicLink(at: pause, withDestinationURL: legacyConfig)
         check(CaptureBoundary.paused(in: root))
         try fm.removeItem(at: pause)
 
         for invalid in ["{", #"{"ambient_ocr_enabled":1}"#, #"{"default_allowed_tier":true}"#,
-                        #"{"ambient_exclude_titles":"BAD"}"#, #"{"session_tiers":{"other":false}}"#] {
-            try write(invalid, config)
+                        #"{"allow_sessions":"BAD"}"#, #"{"ambient_exclude_titles":"BAD"}"#,
+                        #"{"session_tiers":{"other":false}}"#] {
+            try write(invalid, legacyConfig)
             let p = ChatAmbientPolicy.load(from: root)
             check(!p.ambientOcrEnabled && !p.ambientNotifEnabled && !p.captureArticlesEnabled)
+            check(!fm.fileExists(atPath: canonicalConfig.path), "malformed legacy must not migrate")
         }
-        try write(#"{"ocr_capture_all_local_only":false,"notif_capture_all_local_only":false,"ambient_watch_titles":["ORCHARD ROOM"]}"#, config)
+        try write(#"{"ocr_capture_all_local_only":false,"notif_capture_all_local_only":false,"ambient_watch_titles":["ORCHARD ROOM"]}"#, legacyConfig)
         let policy = ChatAmbientPolicy.load(from: root)
+        check(fm.fileExists(atPath: canonicalConfig.path), "valid legacy must migrate to canonical path")
         let title = "ORCHARD ROOM"
         check(policy.isTitleAllowedForOCR(title))
         check(!policy.isTitleAllowedForOCR("ORCHARD RO0M"))
