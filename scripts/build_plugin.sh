@@ -30,8 +30,27 @@ done <<< "$RPATHS"
 
 # A developer identity is an explicit local-only choice. Never pick one from Keychain.
 SIGN_ID="${CODESIGN_IDENTITY:--}"
-codesign --force --sign "$SIGN_ID" "$HELPER"
+BUNDLE_ID="${HELPER_BUNDLE_ID:-app.rawmemory.wechat-connector-helper}"
+if [[ ! "$BUNDLE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+  echo "Invalid HELPER_BUNDLE_ID: $BUNDLE_ID" >&2
+  exit 1
+fi
+if [ "$SIGN_ID" = "-" ]; then
+  codesign --force --sign "-" --identifier "$BUNDLE_ID" "$HELPER"
+else
+  codesign --force --sign "$SIGN_ID" --options runtime --timestamp --identifier "$BUNDLE_ID" "$HELPER"
+fi
 codesign --verify --strict "$HELPER"
+CODESIGN_INFO="$(codesign -dv "$HELPER" 2>&1)"
+SIGNED_ID="$(printf '%s\n' "$CODESIGN_INFO" | sed -n 's/^Identifier=//p')"
+if [ "$SIGNED_ID" != "$BUNDLE_ID" ]; then
+  echo "Unexpected helper codesign identifier: expected '$BUNDLE_ID', got '${SIGNED_ID:-<missing>}'" >&2
+  exit 1
+fi
+if [ "$SIGN_ID" != "-" ] && ! printf '%s\n' "$CODESIGN_INFO" | grep -Eq '^CodeDirectory .*flags=0x[0-9a-fA-F]+\(([^)]*,)?runtime(,[^)]*)?\)'; then
+  echo "Expected hardened runtime flag in helper signature for non-adhoc identity" >&2
+  exit 1
+fi
 
 python3 - "$ROOT_DIR" "$DIST_DIR" <<'PY'
 import hashlib, json, sys, zipfile
