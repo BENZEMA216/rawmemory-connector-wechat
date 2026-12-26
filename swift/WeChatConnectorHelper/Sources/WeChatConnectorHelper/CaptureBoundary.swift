@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 
 /// Restrict the helper to the owner's local Hub, including when a custom port is used.
@@ -30,6 +31,51 @@ enum CaptureBoundary {
         "com.tencent.xinWeChat", "com.tencent.flue.WeChatAppEx", "com.tencent.flue.WeApp",
     ]
 
+    static let maxPauseFileBytes = 64 * 1024
+
+    private enum PauseFileReadResult {
+        case missing
+        case loaded(Data)
+        case unsafe
+    }
+
+    private static func readPauseFileSafely(at url: URL) -> PauseFileReadResult {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0 {
+            return errno == ENOENT ? .missing : .unsafe
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= Int64(maxPauseFileBytes)
+        else {
+            return .unsafe
+        }
+
+        var data = Data()
+        data.reserveCapacity(min(Int(st.st_size), maxPauseFileBytes))
+        var buf = [UInt8](repeating: 0, count: 8192)
+        while true {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n > 0 {
+                if data.count + n > maxPauseFileBytes {
+                    return .unsafe
+                }
+                data.append(buf, count: n)
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return .unsafe
+            }
+        }
+        return .loaded(data)
+    }
+
     static func paused(in root: URL, now: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> Bool {
         struct State: Decodable {
             let paused: Bool?
@@ -37,17 +83,21 @@ enum CaptureBoundary {
             let paused_until_ms: Int64?
         }
         let url = root.appendingPathComponent("privacy_pause.json")
-        do {
-            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
-            guard attrs[.type] as? FileAttributeType == .typeRegular,
-                  (attrs[.size] as? NSNumber)?.intValue ?? Int.max <= 16384 else { return true }
-            let state = try JSONDecoder().decode(State.self, from: Data(contentsOf: url))
-            if let until = state.paused_until_ms, until > now { return true }
-            guard state.paused == true else { return false }
-            return state.until_ms.map { $0 > now } ?? true
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+        switch readPauseFileSafely(at: url) {
+        case .missing:
             return false
-        } catch { return true }
+        case .unsafe:
+            return true
+        case .loaded(let data):
+            do {
+                let state = try JSONDecoder().decode(State.self, from: data)
+                if let until = state.paused_until_ms, until > now { return true }
+                guard state.paused == true else { return false }
+                return state.until_ms.map { $0 > now } ?? true
+            } catch {
+                return true
+            }
+        }
     }
 
     static func sessionAvailable() -> Bool {
@@ -413,21 +463,169 @@ final class DaemonHealthTracker: @unchecked Sendable {
         }
     }
 
+    private static func trimTrailingSlash(_ path: String) -> String {
+        var trimmed = path
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed
+    }
+
+    private static func openOrCreatePrivateDirectoryFD(at dir: URL) -> Int32? {
+        var current = dir
+        var missing: [String] = []
+        var st = stat()
+        while Darwin.lstat(trimTrailingSlash(current.path), &st) != 0 {
+            guard errno == ENOENT else { return nil }
+            let name = current.lastPathComponent
+            let parent = current.deletingLastPathComponent()
+            guard !name.isEmpty, name != "/", name != ".", name != "..",
+                  trimTrailingSlash(parent.path) != trimTrailingSlash(current.path)
+            else {
+                return nil
+            }
+            missing.append(name)
+            current = parent
+        }
+        // Refuse symlinked or non-directory existing parent/ancestor.
+        guard (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
+
+        var dirfd = Darwin.open(
+            trimTrailingSlash(current.path),
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        )
+        guard dirfd >= 0 else { return nil }
+
+        for name in missing.reversed() {
+            if Darwin.mkdirat(dirfd, name, mode_t(0o700)) != 0 && errno != EEXIST {
+                _ = Darwin.close(dirfd)
+                return nil
+            }
+            let nextfd = Darwin.openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            _ = Darwin.close(dirfd)
+            guard nextfd >= 0 else { return nil }
+            dirfd = nextfd
+            var childSt = stat()
+            guard Darwin.fstat(dirfd, &childSt) == 0,
+                  (childSt.st_mode & S_IFMT) == S_IFDIR
+            else {
+                _ = Darwin.close(dirfd)
+                return nil
+            }
+            if childSt.st_uid == Darwin.geteuid() {
+                _ = Darwin.fchmod(dirfd, mode_t(0o700))
+            }
+        }
+
+        var finalSt = stat()
+        guard Darwin.fstat(dirfd, &finalSt) == 0,
+              (finalSt.st_mode & S_IFMT) == S_IFDIR
+        else {
+            _ = Darwin.close(dirfd)
+            return nil
+        }
+        let homePath = trimTrailingSlash(FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path)
+        let dirPath = trimTrailingSlash(dir.standardizedFileURL.path)
+        let protectedDirs: Set<String> = ["/", "/tmp", "/private/tmp", homePath]
+        if finalSt.st_uid == Darwin.geteuid(),
+           !protectedDirs.contains(dirPath),
+           (finalSt.st_mode & 0o777) != 0o700
+        {
+            _ = Darwin.fchmod(dirfd, mode_t(0o700))
+        }
+        return dirfd
+    }
+
+    @discardableResult
+    static func atomicWritePrivateJSON(_ data: Data, to url: URL) -> Bool {
+        let fileName = url.lastPathComponent
+        guard !fileName.isEmpty, fileName != ".", fileName != "..", !fileName.contains("/") else {
+            return false
+        }
+        let dir = url.deletingLastPathComponent()
+        guard let dirfd = openOrCreatePrivateDirectoryFD(at: dir) else {
+            return false
+        }
+        defer { _ = Darwin.close(dirfd) }
+
+        // Refuse symlink or non-regular target before creating temp file.
+        var targetSt = stat()
+        if Darwin.fstatat(dirfd, fileName, &targetSt, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard (targetSt.st_mode & S_IFMT) == S_IFREG else {
+                return false
+            }
+        } else if errno != ENOENT {
+            return false
+        }
+
+        let tmpName = ".\(fileName).\(UUID().uuidString).tmp"
+        let fd = Darwin.openat(
+            dirfd,
+            tmpName,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            mode_t(0o600)
+        )
+        guard fd >= 0 else { return false }
+
+        var fdClosed = false
+        var renamed = false
+        defer {
+            if !fdClosed {
+                _ = Darwin.close(fd)
+            }
+            if !renamed {
+                _ = Darwin.unlinkat(dirfd, tmpName, 0)
+            }
+        }
+
+        // Explicitly enforce 0o600 regardless of process umask.
+        guard Darwin.fchmod(fd, mode_t(0o600)) == 0 else { return false }
+
+        var writeOk = true
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var written = 0
+            while written < rawBuf.count {
+                let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    writeOk = false
+                    break
+                }
+            }
+        }
+        guard writeOk, Darwin.fsync(fd) == 0 else { return false }
+        let closeResult = Darwin.close(fd)
+        fdClosed = true
+        guard closeResult == 0 else { return false }
+
+        // Re-verify target immediately before atomic rename so a symlink cannot be replaced.
+        var preRenameSt = stat()
+        if Darwin.fstatat(dirfd, fileName, &preRenameSt, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard (preRenameSt.st_mode & S_IFMT) == S_IFREG else {
+                return false
+            }
+        } else if errno != ENOENT {
+            return false
+        }
+
+        guard Darwin.renameat(dirfd, tmpName, dirfd, fileName) == 0 else {
+            return false
+        }
+        renamed = true
+        return true
+    }
+
     private func writeLatestLockedSnapshot() {
         guard let url = healthURL else { return }
         let snap = lock.withLock { state }
-        do {
-            let dir = url.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let data = try JSONSerialization.data(withJSONObject: snap.toJSONObject(), options: [.sortedKeys])
-            let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
-            try data.write(to: tmp, options: .atomic)
-            _ = try? FileManager.default.replaceItemAt(url, withItemAt: tmp)
-            if FileManager.default.fileExists(atPath: tmp.path) {
-                try? FileManager.default.removeItem(at: tmp)
-            }
-        } catch {
-            // Best-effort health file persistence must never crash the sensor.
+        guard let data = try? JSONSerialization.data(withJSONObject: snap.toJSONObject(), options: [.sortedKeys]) else {
+            return
         }
+        // Best-effort private health file persistence must never crash the sensor.
+        Self.atomicWritePrivateJSON(data, to: url)
     }
 }

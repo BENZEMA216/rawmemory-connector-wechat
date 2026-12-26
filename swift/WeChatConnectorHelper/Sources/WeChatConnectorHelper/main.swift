@@ -1,27 +1,105 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import Foundation
 
 /// Standalone headless macOS helper daemon for the community `rawmemory-connector-wechat` plugin.
 /// Runs completely outside Raw Memory.app and communicates strictly via localhost HTTP `/api/v2/events/batch`.
 @MainActor
 final class HelperDelegate: NSObject, NSApplicationDelegate {
+    nonisolated static let defaultRefreshInterval: TimeInterval = 60.0
+    nonisolated static let defaultRefreshTolerance: TimeInterval = 6.0
+
     private let dataDir: URL
     private let health: DaemonHealthTracker
     private let engine: EngineManager
     private let ocrSensor: NativeWeChatOCRSensor
     private let notifSensor: NativeWeChatNotifSensor
+    private let workspaceNotificationCenter: NotificationCenter
+    private let distributedNotificationCenter: NotificationCenter
+    private let refreshInterval: TimeInterval
+    private let refreshTolerance: TimeInterval
+    private let startSensors: Bool
+    private let terminationSignals: [Int32]
+    private let onRefreshTick: (() -> Void)?
+    private let onWakeResume: (() -> Void)?
+    private let terminateAction: @MainActor () -> Void
+
     private var appObserver: NSObjectProtocol?
     private var refreshTimer: Timer?
     private var interruptions: [NSObjectProtocol] = []
     private var wakeObservers: [NSObjectProtocol] = []
-    private var isWeChatActive: Bool = false
+    private var distributedObservers: [NSObjectProtocol] = []
+    private var signalSources: [DispatchSourceSignal] = []
 
-    init(dataDir: URL, baseURL: URL, stateDir: URL) {
+    private var isWeChatActive: Bool = false
+    private(set) var isRunning: Bool = false
+    private(set) var didBeginShutdown: Bool = false
+    private(set) var isSystemSleeping: Bool = false
+    private(set) var isDisplayAsleep: Bool = false
+    private(set) var isSessionLocked: Bool = false
+    private(set) var installedSignalNumbers: [Int32] = []
+
+    var isSuspendedForSleepOrLock: Bool {
+        isSystemSleeping || isDisplayAsleep || isSessionLocked
+    }
+
+    var shouldRunRefreshTimer: Bool {
+        isRunning && !didBeginShutdown && !isSuspendedForSleepOrLock
+    }
+
+    var isRefreshTimerActive: Bool {
+        refreshTimer?.isValid == true
+    }
+
+    var activeRefreshTimerInterval: TimeInterval? {
+        guard let timer = refreshTimer, timer.isValid else { return nil }
+        return timer.timeInterval
+    }
+
+    var activeRefreshTimerTolerance: TimeInterval? {
+        guard let timer = refreshTimer, timer.isValid else { return nil }
+        return timer.tolerance
+    }
+
+    var activeSignalSourceCount: Int {
+        signalSources.count
+    }
+
+    init(
+        dataDir: URL,
+        baseURL: URL,
+        stateDir: URL,
+        workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        distributedNotificationCenter: NotificationCenter = DistributedNotificationCenter.default(),
+        refreshInterval: TimeInterval = HelperDelegate.defaultRefreshInterval,
+        refreshTolerance: TimeInterval = HelperDelegate.defaultRefreshTolerance,
+        startSensors: Bool = true,
+        terminationSignals: [Int32] = [SIGTERM, SIGINT],
+        onRefreshTick: (() -> Void)? = nil,
+        onWakeResume: (() -> Void)? = nil,
+        terminateAction: (@MainActor () -> Void)? = nil
+    ) {
         self.dataDir = dataDir
         self.health = DaemonHealthTracker(healthURL: stateDir.appendingPathComponent("daemon_health.json"))
         self.engine = EngineManager(dataDir: dataDir, baseURL: baseURL, health: health)
+        self.workspaceNotificationCenter = workspaceNotificationCenter
+        self.distributedNotificationCenter = distributedNotificationCenter
+        self.refreshInterval = refreshInterval
+        self.refreshTolerance = refreshTolerance
+        self.startSensors = startSensors
+        self.terminationSignals = terminationSignals
+        self.onRefreshTick = onRefreshTick
+        self.onWakeResume = onWakeResume
+        self.terminateAction = terminateAction ?? {
+            NSApp.terminate(nil)
+            // `NSApp.terminate(nil)` does not return on normal termination; if a headless
+            // `.prohibited` run-loop state defers it, exit cleanly now that sensors are stopped.
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3) {
+                Darwin.exit(0)
+            }
+        }
         self.ocrSensor = NativeWeChatOCRSensor(
             engine: engine,
             isPaused: { CaptureBoundary.paused(in: dataDir) || !CaptureBoundary.sessionAvailable() },
@@ -53,48 +131,194 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        fputs("[wechat-connector] started\n", stderr)
+    private func suspendRefreshTimer() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+    }
+
+    private func syncRefreshTimerState() {
+        guard shouldRunRefreshTimer else {
+            suspendRefreshTimer()
+            return
+        }
+        // Prevent double-scheduling when display wake, system wake, and unlock fire back-to-back.
+        if let existing = refreshTimer, existing.isValid {
+            return
+        }
+        refreshTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.shouldRunRefreshTimer else { return }
+                self.performPeriodicRefresh()
+            }
+        }
+        // Allow macOS timer coalescing (10% tolerance) to batch wakeups for energy efficiency.
+        timer.tolerance = refreshTolerance
+        refreshTimer = timer
+    }
+
+    private func performPeriodicRefresh() {
+        onRefreshTick?()
+        guard startSensors else { return }
         refreshHealthAndSensors()
         Task { await engine.refreshKnownSessions() }
-        notifSensor.start()
+    }
 
-        appObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            MainActor.assumeIsolated {
-                self?.handleActivation(app)
-            }
+    func handleSleepOrLockStateChange(
+        systemSleeping: Bool? = nil,
+        displayAsleep: Bool? = nil,
+        sessionLocked: Bool? = nil
+    ) {
+        guard !didBeginShutdown else { return }
+        let wasSuspended = isSuspendedForSleepOrLock
+        if let value = systemSleeping { isSystemSleeping = value }
+        if let value = displayAsleep { isDisplayAsleep = value }
+        if let value = sessionLocked { isSessionLocked = value }
+        let nowSuspended = isSuspendedForSleepOrLock
+
+        if nowSuspended {
+            isWeChatActive = false
+            ocrSensor.stop()
+            suspendRefreshTimer()
+            return
         }
-        let center = NSWorkspace.shared.notificationCenter
-        for event in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification,
-                      NSWorkspace.sessionDidResignActiveNotification] {
-            interruptions.append(center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.ocrSensor.interrupt() }
-            })
+
+        syncRefreshTimerState()
+        isWeChatActive = false
+        if startSensors {
+            refreshHealthAndSensors()
         }
-        for event in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification,
-                      NSWorkspace.sessionDidBecomeActiveNotification] {
-            wakeObservers.append(center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.isWeChatActive = false
-                    self?.refreshHealthAndSensors()
-                }
-            })
-        }
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.refreshHealthAndSensors()
-                Task { await self.engine.refreshKnownSessions() }
-            }
+        if wasSuspended {
+            onWakeResume?()
         }
     }
 
+    /// Ignore default POSIX `SIGTERM`/`SIGINT` delivery and handle them via retained GCD
+    /// signal sources on `.main` so plugin stops run graceful shutdown cleanup instead of
+    /// exiting abruptly without invoking `applicationWillTerminate`.
+    private func installTerminationSignalHandlers() {
+        guard signalSources.isEmpty, !didBeginShutdown else { return }
+        for sig in terminationSignals {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else {
+                        Darwin.exit(0)
+                    }
+                    self.handleTerminationSignal()
+                }
+            }
+            source.resume()
+            signalSources.append(source)
+            installedSignalNumbers.append(sig)
+        }
+    }
+
+    private func handleTerminationSignal() {
+        guard !didBeginShutdown else { return }
+        performShutdownOnce()
+        terminateAction()
+    }
+
+    private func installWorkspaceAndSessionObservers() {
+        let center = workspaceNotificationCenter
+        if startSensors {
+            appObserver = center.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                MainActor.assumeIsolated {
+                    self?.handleActivation(app)
+                }
+            }
+        }
+        interruptions.append(
+            center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleSleepOrLockStateChange(systemSleeping: true)
+                }
+            }
+        )
+        interruptions.append(
+            center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleSleepOrLockStateChange(displayAsleep: true)
+                }
+            }
+        )
+        interruptions.append(
+            center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleSleepOrLockStateChange(sessionLocked: true)
+                }
+            }
+        )
+        wakeObservers.append(
+            center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleSleepOrLockStateChange(systemSleeping: false)
+                }
+            }
+        )
+        wakeObservers.append(
+            center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleSleepOrLockStateChange(displayAsleep: false)
+                }
+            }
+        )
+        wakeObservers.append(
+            center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleSleepOrLockStateChange(sessionLocked: false)
+                }
+            }
+        )
+
+        let distCenter = distributedNotificationCenter
+        distributedObservers.append(
+            distCenter.addObserver(
+                forName: Notification.Name("com.apple.screenIsLocked"),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleSleepOrLockStateChange(sessionLocked: true)
+                }
+            }
+        )
+        distributedObservers.append(
+            distCenter.addObserver(
+                forName: Notification.Name("com.apple.screenIsUnlocked"),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleSleepOrLockStateChange(sessionLocked: false)
+                }
+            }
+        )
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard !didBeginShutdown else { return }
+        isRunning = true
+        installTerminationSignalHandlers()
+        fputs("[wechat-connector] started\n", stderr)
+        if startSensors {
+            refreshHealthAndSensors()
+            Task { await engine.refreshKnownSessions() }
+            notifSensor.start()
+        }
+        installWorkspaceAndSessionObservers()
+        syncRefreshTimerState()
+    }
+
     private func handleActivation(_ app: NSRunningApplication) {
+        guard !isSuspendedForSleepOrLock, !didBeginShutdown else { return }
         let active = CaptureBoundary.bundleIDs.contains(app.bundleIdentifier ?? "")
         if active != isWeChatActive {
             isWeChatActive = active
@@ -102,17 +326,41 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        if let obs = appObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+    func performShutdownOnce() {
+        guard !didBeginShutdown else { return }
+        didBeginShutdown = true
+        isRunning = false
+        for source in signalSources {
+            source.cancel()
         }
-        for observer in interruptions { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        signalSources.removeAll()
+        if let obs = appObserver {
+            workspaceNotificationCenter.removeObserver(obs)
+            appObserver = nil
+        }
+        for observer in interruptions {
+            workspaceNotificationCenter.removeObserver(observer)
+        }
         interruptions.removeAll()
-        for observer in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        for observer in wakeObservers {
+            workspaceNotificationCenter.removeObserver(observer)
+        }
         wakeObservers.removeAll()
-        refreshTimer?.invalidate()
+        for observer in distributedObservers {
+            distributedNotificationCenter.removeObserver(observer)
+        }
+        distributedObservers.removeAll()
+        suspendRefreshTimer()
+        isWeChatActive = false
         ocrSensor.stop()
         notifSensor.stop()
+        if startSensors {
+            health.flushSync()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        performShutdownOnce()
     }
 }
 
