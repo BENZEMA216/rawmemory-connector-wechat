@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -10,14 +11,19 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_SCRIPT = REPO_ROOT / "scripts" / "build_plugin.sh"
 DEFAULT_BUNDLE_ID = "app.rawmemory.wechat-connector-helper"
 
 
-def _write_executable(path: Path, content: str) -> None:
-    path.write_text(content, encoding="utf-8")
+def _write_python_stub(path: Path, content: str) -> None:
+    # A shebang splits Python interpreter paths at whitespace. Quote the exact
+    # interpreter in a shell launcher and forward all arguments unchanged.
+    path.with_suffix(".py").write_text(content, encoding="utf-8")
+    launcher = f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$0.py" "$@"\n'
+    path.write_text(launcher, encoding="utf-8")
     path.chmod(0o755)
 
 
@@ -44,10 +50,9 @@ def _install_stub_toolchain(
     stub_dir.mkdir(parents=True, exist_ok=True)
     state_path = stub_dir / "codesign_state.json"
 
-    _write_executable(
+    _write_python_stub(
         stub_dir / "swift",
-        f"""#!{sys.executable}
-import sys
+        f"""import sys
 from pathlib import Path
 
 out = Path.cwd() / ".build" / "release" / "wechat-connector-helper"
@@ -57,10 +62,9 @@ out.chmod(0o755)
 """,
     )
 
-    _write_executable(
+    _write_python_stub(
         stub_dir / "xcrun",
-        f"""#!{sys.executable}
-import sys
+        """import sys
 
 args = sys.argv[1:]
 if args[:2] == ["strip", "-S"]:
@@ -69,15 +73,14 @@ if args[:2] == ["otool", "-l"]:
     sys.exit(0)
 if args[:2] == ["install_name_tool", "-delete_rpath"]:
     sys.exit(0)
-sys.stderr.write(f"unexpected xcrun invocation: {{args}}\\n")
+sys.stderr.write(f"unexpected xcrun invocation: {args}\\n")
 sys.exit(1)
 """,
     )
 
-    _write_executable(
+    _write_python_stub(
         stub_dir / "codesign",
-        f"""#!{sys.executable}
-import json
+        f"""import json
 import sys
 from pathlib import Path
 
@@ -170,6 +173,7 @@ class BuildPluginTests(unittest.TestCase):
         proc = subprocess.run(
             ["bash", str(repo / "scripts" / "build_plugin.sh")],
             cwd=repo,
+            check=False,
             env=env,
             capture_output=True,
             text=True,
@@ -177,8 +181,19 @@ class BuildPluginTests(unittest.TestCase):
         )
         return proc, _read_codesign_log(log_path), repo
 
+    def test_stub_forwards_arguments_when_interpreter_path_has_spaces(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test runner ") as tmp:
+            interpreter = Path(tmp) / "Python's executable"
+            interpreter.symlink_to(sys.executable)
+            stub = Path(tmp) / "tool"
+            with patch.object(sys, "executable", str(interpreter)):
+                _write_python_stub(stub, "import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+            args = ["one argument", "two", "$literal"]
+            proc = subprocess.run([str(stub), *args], text=True, capture_output=True, check=True, timeout=10)
+            self.assertEqual(json.loads(proc.stdout), args)
+
     def test_build_script_passes_bash_syntax_check(self) -> None:
-        proc = subprocess.run(["bash", "-n", str(BUILD_SCRIPT)], capture_output=True, text=True, timeout=10)
+        proc = subprocess.run(["bash", "-n", str(BUILD_SCRIPT)], check=False, capture_output=True, text=True, timeout=10)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_adhoc_signing_uses_stable_identifier_without_hardened_runtime(self) -> None:
@@ -269,10 +284,9 @@ class BuildPluginTests(unittest.TestCase):
             stub_dir = base / "stubs"
             stub_dir.mkdir()
             # Stub only `swift` so real `xcrun` and `/usr/bin/codesign` execute end-to-end.
-            _write_executable(
+            _write_python_stub(
                 stub_dir / "swift",
-                f"""#!{sys.executable}
-import os
+                """import os
 import shutil
 from pathlib import Path
 
@@ -290,6 +304,7 @@ os.chmod(out, 0o755)
             proc = subprocess.run(
                 ["bash", str(repo / "scripts" / "build_plugin.sh")],
                 cwd=repo,
+                check=False,
                 env=env,
                 capture_output=True,
                 text=True,

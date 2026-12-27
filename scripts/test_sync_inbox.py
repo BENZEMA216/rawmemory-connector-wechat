@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import codecs
 import json
-import os
 import stat
 import subprocess
 import sys
@@ -186,7 +185,7 @@ class InboxTests(unittest.TestCase):
         for args, payload in ((["--normalize-export"], b"private-marker" + b"x" * 1048576),
                               (["--endpoint", "http://localhost:private-marker"], b""),
                               (["--endpoint", "https://private-marker@example.org"], b"")):
-            run = subprocess.run([sys.executable, script, *args], input=payload, capture_output=True, timeout=5)
+            run = subprocess.run([sys.executable, script, *args], input=payload, capture_output=True, check=False, timeout=5)
             self.assertEqual(run.returncode, 2)
             self.assertNotIn(b"private-marker", run.stdout + run.stderr)
             self.assertNotIn(b"Traceback", run.stderr)
@@ -392,23 +391,21 @@ class ConfigMigrationTests(unittest.TestCase):
             '{"ambient_ocr_enabled": true, "extra": NaN}',
         ]
         for payload in bad_payloads:
-            with self.subTest(target="legacy", payload=payload):
-                with tempfile.TemporaryDirectory() as tmp:
-                    root = Path(tmp)
-                    legacy = root / LEGACY_CONFIG_RELPATH
-                    legacy.parent.mkdir(parents=True)
-                    legacy.write_text(payload, encoding="utf-8")
-                    self._assert_fail_closed(load_plugin_config(root))
-                    # Must never create canonical from malformed legacy config.
-                    self.assertFalse((root / CANONICAL_CONFIG_RELPATH).exists())
+            with self.subTest(target="legacy", payload=payload), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                legacy = root / LEGACY_CONFIG_RELPATH
+                legacy.parent.mkdir(parents=True)
+                legacy.write_text(payload, encoding="utf-8")
+                self._assert_fail_closed(load_plugin_config(root))
+                # Must never create canonical from malformed legacy config.
+                self.assertFalse((root / CANONICAL_CONFIG_RELPATH).exists())
 
-            with self.subTest(target="canonical", payload=payload):
-                with tempfile.TemporaryDirectory() as tmp:
-                    root = Path(tmp)
-                    canonical = root / CANONICAL_CONFIG_RELPATH
-                    canonical.parent.mkdir(parents=True)
-                    canonical.write_text(payload, encoding="utf-8")
-                    self._assert_fail_closed(load_plugin_config(root))
+            with self.subTest(target="canonical", payload=payload), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                canonical = root / CANONICAL_CONFIG_RELPATH
+                canonical.parent.mkdir(parents=True)
+                canonical.write_text(payload, encoding="utf-8")
+                self._assert_fail_closed(load_plugin_config(root))
 
         self.assertFalse(validate_plugin_config(["not", "a", "dict"]))
         self.assertFalse(validate_plugin_config({"allow_sessions": "string-not-list"}))

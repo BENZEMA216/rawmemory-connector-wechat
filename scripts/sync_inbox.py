@@ -117,10 +117,7 @@ def validate_plugin_config(data: object) -> bool:
                 isinstance(k, str) and isinstance(v, str) for k, v in val.items()
             ):
                 return False
-    if "session_tiers" in data:
-        if not all(v in _VALID_TIERS for v in data["session_tiers"].values()):
-            return False
-    return True
+    return "session_tiers" not in data or all(v in _VALID_TIERS for v in data["session_tiers"].values())
 
 
 def _reject_json_constant(token: str) -> None:
@@ -323,7 +320,7 @@ _ENVELOPE = re.compile(r"""
           | \s*>\s*<(?:[\w.-]+:)?(?:appmsg|sysmsg|revokemsg|pat|title|des|url|img|voicemsg|videomsg|emoji)\b
         )
     )
-""", re.I | re.S | re.X)
+""", re.IGNORECASE | re.DOTALL | re.VERBOSE)
 _MARKUP = re.compile(r"<[/!?a-zA-Z][^>]*>")
 
 
@@ -352,7 +349,7 @@ def sanitize_text(text: str, *, title: bool = False) -> str:
 _PLAIN_RECALL = re.compile(
     r'^(?:(?P<zh_actor>[^"\n]{1,40})\s*撤回了一条消息|"[^"\n]{1,40}"\s*撤回了一条消息|'
     r'“[^”\n]{1,40}”\s*撤回了一条消息|(?P<en_actor>[A-Za-z0-9._ -]{1,40})\s+recalled a message)(?:\s*(?:重新编辑|Re-edit))?$',
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -363,8 +360,8 @@ def _plain_recall_actor(raw: str) -> str:
         return ""
     if not _PLAIN_RECALL.match(cleaned):
         return ""
-    actor_raw = re.sub(r"\s*(?:重新编辑|Re-edit)$", "", cleaned, flags=re.I)
-    actor_raw = re.sub(r"(?:撤回了一条消息|recalled a message)$", "", actor_raw, flags=re.I).strip(" \"'“”「」")
+    actor_raw = re.sub(r"\s*(?:重新编辑|Re-edit)$", "", cleaned, flags=re.IGNORECASE)
+    actor_raw = re.sub(r"(?:撤回了一条消息|recalled a message)$", "", actor_raw, flags=re.IGNORECASE).strip(" \"'“”「」")
     return "self" if actor_raw.lower() in {"你", "you"} else (actor_raw or "unknown")
 
 
@@ -382,11 +379,11 @@ def clean_message(text: str) -> str:
 
     # Strip the optional sender and XML declaration before parsing the full root.
     text = envelope.string[envelope.start("xml"):]
-    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", text, re.I):
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", text, re.IGNORECASE):
         return ""
     # WeChat exports contain both bare '&' in URLs and escaped fields. Preserve the
     # text until field cleanup so XML text and CDATA get exactly one decoding pass.
-    text = re.sub(r"<!\[CDATA\[.*?\]\]>|&", lambda m: "&amp;" if m[0] == "&" else m[0], text, flags=re.S)
+    text = re.sub(r"<!\[CDATA\[.*?\]\]>|&", lambda m: "&amp;" if m[0] == "&" else m[0], text, flags=re.DOTALL)
     try:
         root = ET.fromstring(text)
     except ET.ParseError:
@@ -452,9 +449,9 @@ def parse_message_metadata(text: str) -> dict:
         return meta
 
     xml_text = envelope.string[envelope.start("xml"):]
-    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", xml_text, re.I):
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", xml_text, re.IGNORECASE):
         return meta
-    xml_text = re.sub(r"<!\[CDATA\[.*?\]\]>|&", lambda m: "&amp;" if m[0] == "&" else m[0], xml_text, flags=re.S)
+    xml_text = re.sub(r"<!\[CDATA\[.*?\]\]>|&", lambda m: "&amp;" if m[0] == "&" else m[0], xml_text, flags=re.DOTALL)
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
@@ -468,7 +465,7 @@ def parse_message_metadata(text: str) -> dict:
         meta["recalled"] = True
         direct = root is revoke or (root.tag == "sysmsg" and revoke in list(root))
         new_id = _message_reference(revoke) if direct and list(root.iter("revokemsg")) == [revoke] else ""
-        replace_txt = sanitize_text("".join((revoke.find("replacemsg").itertext() if revoke.find("replacemsg") is not None else [])), title=True)
+        replace_txt = sanitize_text("".join(revoke.find("replacemsg").itertext() if revoke.find("replacemsg") is not None else []), title=True)
         if new_id:
             meta["recalled_source_id"] = new_id
         if replace_txt:
