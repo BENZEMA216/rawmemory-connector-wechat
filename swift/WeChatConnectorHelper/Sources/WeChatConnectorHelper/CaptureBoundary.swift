@@ -280,7 +280,10 @@ final class DaemonHealthTracker: @unchecked Sendable {
         var screenCaptureGranted: Bool = false
         var accessibilityTrusted: Bool = false
         var paused: Bool = false
-        var notifAttached: Bool = false
+        var notifState: NotificationState = .starting
+        var notifSubscriptionCount = 0
+        var notifUnavailableSinceMs: Int64 = 0
+        var notifAttached: Bool { notifState == .attached && notifSubscriptionCount > 0 }
         var ocrInFlight: Bool = false
         var ocrTimeouts: Int = 0
         var ocrWatchdogResets: Int = 0
@@ -300,6 +303,9 @@ final class DaemonHealthTracker: @unchecked Sendable {
                 "accessibility_trusted": accessibilityTrusted,
                 "paused": paused,
                 "notif_attached": notifAttached,
+                "notif_state": notifState.rawValue,
+                "notif_subscription_count": notifSubscriptionCount,
+                "notif_unavailable_since_ms": notifUnavailableSinceMs,
                 "ocr_in_flight": ocrInFlight,
                 "ocr_timeouts": ocrTimeouts,
                 "ocr_watchdog_resets": ocrWatchdogResets,
@@ -332,18 +338,23 @@ final class DaemonHealthTracker: @unchecked Sendable {
 
     private func recomputeLocked(now: Int64) {
         state.heartbeatAtMs = now
+        if state.lastErrorCode.hasPrefix("notif_") { state.lastErrorCode = "" }
+        let requiresAX = state.notifState != .disabled && state.notifState != .noScope
         if state.paused {
             state.status = "paused"
             if state.lastErrorCode.hasPrefix("tcc_") { state.lastErrorCode = "" }
-        } else if !state.screenCaptureGranted && !state.accessibilityTrusted {
+        } else if !state.screenCaptureGranted && !state.accessibilityTrusted && requiresAX {
             state.status = "permission_required"
             state.lastErrorCode = "tcc_screen_and_accessibility_denied"
         } else if !state.screenCaptureGranted {
             state.status = "degraded"
             state.lastErrorCode = "tcc_screen_capture_denied"
-        } else if !state.accessibilityTrusted {
+        } else if !state.accessibilityTrusted && requiresAX {
             state.status = "degraded"
             state.lastErrorCode = "tcc_accessibility_denied"
+        } else if state.notifState.unavailable {
+            state.status = "degraded"
+            state.lastErrorCode = "notif_" + state.notifState.rawValue
         } else if state.consecutiveDeliveryFailures >= 3 {
             state.status = "degraded"
         } else {
@@ -353,24 +364,46 @@ final class DaemonHealthTracker: @unchecked Sendable {
     }
 
     @discardableResult
-    func updatePermissions(screenCapture: Bool, accessibility: Bool, paused: Bool, notifAttached: Bool? = nil) -> (Snapshot, String?) {
+    func updatePermissions(
+        screenCapture: Bool, accessibility: Bool, paused: Bool,
+        notification: NotificationState? = nil, subscriptions: Int = 0
+    ) -> (Snapshot, String?) {
         let now = Self.nowMs()
         let (snap, logLine, shouldPersist): (Snapshot, String?, Bool) = lock.withLock {
             state.screenCaptureGranted = screenCapture
             state.accessibilityTrusted = accessibility
             state.paused = paused
-            if let notifAttached { state.notifAttached = notifAttached }
+            // The independent OCR heartbeat can detect a revoked permission early, but
+            // it cannot prove an AX banner subscription is active or clear its failure.
+            var next = notification
+            if paused {
+                next = .paused
+            } else if notification == nil && !accessibility && state.notifState == .attached {
+                next = .accessibilityDenied
+            }
+            if var next {
+                if next == .attached && (!accessibility || subscriptions < 1) {
+                    next = accessibility ? .registrationFailed : .accessibilityDenied
+                }
+                state.notifState = next
+                state.notifSubscriptionCount = next == .attached ? subscriptions : 0
+                if next.unavailable {
+                    if state.notifUnavailableSinceMs == 0 { state.notifUnavailableSinceMs = now }
+                } else {
+                    state.notifUnavailableSinceMs = 0
+                }
+            }
             recomputeLocked(now: now)
-            let key = "\(state.status)|sc=\(state.screenCaptureGranted)|ax=\(state.accessibilityTrusted)|p=\(state.paused)|na=\(state.notifAttached)"
+            let key = "\(state.status)|sc=\(state.screenCaptureGranted)|ax=\(state.accessibilityTrusted)|p=\(state.paused)|na=\(state.notifState.rawValue)|ns=\(state.notifSubscriptionCount)"
             var line: String? = nil
             var persistNow = (now - lastPersistedAtMs) >= 30_000
             if key != lastLoggedKey {
                 lastLoggedKey = key
                 persistNow = true
-                let hint = (!screenCapture || !accessibility) && !paused
+                let hint = state.lastErrorCode.hasPrefix("tcc_") && !paused
                     ? " hint=regrant_macos_tcc_if_host_resigned"
                     : ""
-                line = "[wechat-connector] health status=\(state.status) screen_capture=\(screenCapture) accessibility=\(accessibility) notif_attached=\(state.notifAttached) paused=\(paused)\(hint)\n"
+                line = "[wechat-connector] health status=\(state.status) screen_capture=\(screenCapture) accessibility=\(accessibility) notif_attached=\(state.notifAttached) notif_state=\(state.notifState.rawValue) paused=\(paused)\(hint)\n"
             }
             if persistNow { lastPersistedAtMs = now }
             return (state, line, persistNow)

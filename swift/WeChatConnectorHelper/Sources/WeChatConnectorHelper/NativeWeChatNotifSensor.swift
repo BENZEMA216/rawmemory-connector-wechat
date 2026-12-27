@@ -2,15 +2,77 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-/// In-process 0%-CPU event-driven macOS Notification Center AX banner observer for WeChat.
+/// A successful AXObserverCreate alone does not subscribe to any notifications.
+enum NotificationState: String {
+    case starting, paused, disabled, attached
+    case noScope = "no_scope"
+    case accessibilityDenied = "accessibility_denied"
+    case centerUnavailable = "center_unavailable"
+    case registrationFailed = "registration_failed"
+
+    var unavailable: Bool {
+        self == .accessibilityDenied || self == .centerUnavailable || self == .registrationFailed
+    }
+}
+
+private extension ChatAmbientPolicy {
+    var hasNotificationScope: Bool {
+        notifCaptureAllLocalOnly || !ambientWatchTitles.isEmpty || !allowSessions.isEmpty
+    }
+}
+
+/// Event-driven AX banner observer. The timer only reconciles the subscription, never banner contents.
 final class NativeWeChatNotifSensor {
     private let engine: EngineManager
     private let isPaused: () -> Bool
     private let onCaptureSummary: (String, Int) -> Void
 
-    private var observer: AXObserver?
+    /// Inject the OS boundary so recovery can be tested without requesting permissions
+    /// or reading actual notifications. The wrapper owns the live run-loop source.
+    struct System {
+        var accessibility: () -> Bool = { AXIsProcessTrusted() }
+        var screenCapture: () -> Bool = { CGPreflightScreenCaptureAccess() }
+        var uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        var centerPID: () -> pid_t? = {
+            NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui")
+                .first(where: { !$0.isTerminated && $0.processIdentifier > 0 })?.processIdentifier
+        }
+        var subscribe: (pid_t, NativeWeChatNotifSensor) -> Subscription? = subscribeAX
+    }
+
+    final class DeliveryPermit {
+        private let lock = NSLock()
+        private var cancelled = false
+        var active: Bool { lock.withLock { !cancelled } }
+        func cancel() { lock.withLock { cancelled = true } }
+    }
+
+    final class Subscription {
+        let pid: pid_t
+        let count: Int
+        private(set) var observer: AXObserver?
+        private(set) var active = true
+
+        init(pid: pid_t, count: Int, observer: AXObserver? = nil) {
+            self.pid = pid
+            self.count = count
+            self.observer = observer
+        }
+
+        func cancel() {
+            active = false
+            if let observer {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+                self.observer = nil
+            }
+        }
+    }
+
+    private let system: System
+    private var subscription: Subscription?
+    private var deliveryPermit = DeliveryPermit()
+    private var subscribedAt: TimeInterval = 0
     private var reattachTimer: Timer?
-    private var ncPid: pid_t = 0
 
     private static let uiNoise: Set<String> = ["现在", "now", "回复", "Reply", "关闭", "Close", "选项", "Options"]
     private static let maskedBodies: Set<String> = [
@@ -21,92 +83,110 @@ final class NativeWeChatNotifSensor {
     init(
         engine: EngineManager,
         isPaused: @escaping () -> Bool,
-        onCaptureSummary: @escaping (String, Int) -> Void
+        onCaptureSummary: @escaping (String, Int) -> Void,
+        system: System = System()
     ) {
+        self.system = system
         self.engine = engine
         self.isPaused = isPaused
         self.onCaptureSummary = onCaptureSummary
     }
 
     func start() {
-        stop()
-        attachIfNeeded()
+        guard reattachTimer == nil else { return }
         reattachTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
-            self?.attachIfNeeded()
+            self?.recheckAttachment()
         }
-    }
-
-    func recheckAttachment() {
-        attachIfNeeded()
+        recheckAttachment()
     }
 
     func stop() {
-        reattachTimer?.invalidate()
+        guard let timer = reattachTimer else { return }
+        timer.invalidate()
         reattachTimer = nil
-        if let obs = observer {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
-            observer = nil
-        }
-        ncPid = 0
+        detach()
+        report(.paused, trusted: system.accessibility())
     }
 
-    private func reportHealth(axTrusted: Bool, attached: Bool) {
+    private func detach() {
+        deliveryPermit.cancel()
+        deliveryPermit = DeliveryPermit()
+        subscription?.cancel()
+        subscription = nil
+    }
+
+    private func report(_ state: NotificationState, trusted: Bool) {
         if let (_, logLine) = engine.health?.updatePermissions(
-            screenCapture: CGPreflightScreenCaptureAccess(),
-            accessibility: axTrusted,
-            paused: isPaused(),
-            notifAttached: attached
+            screenCapture: system.screenCapture(),
+            accessibility: trusted,
+            paused: state == .paused,
+            notification: state,
+            subscriptions: subscription?.count ?? 0
         ), let logLine {
             fputs(logLine, stderr)
         }
     }
 
-    private func attachIfNeeded() {
-        let axTrusted = AXIsProcessTrusted()
-        guard axTrusted else {
-            if let oldObs = observer {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(oldObs), .defaultMode)
-                observer = nil
-            }
-            ncPid = 0
-            reportHealth(axTrusted: false, attached: false)
+    func recheckAttachment() {
+        guard reattachTimer?.isValid == true else { return }
+        let trusted = system.accessibility()
+        func inactive(_ state: NotificationState) {
+            detach()
+            report(state, trusted: trusted)
+        }
+        guard !isPaused() else { return inactive(.paused) }
+        let policy = ChatAmbientPolicy.load(from: engine.dataDir)
+        guard policy.ambientNotifEnabled else { return inactive(.disabled) }
+        guard policy.hasNotificationScope else { return inactive(.noScope) }
+        guard trusted else { return inactive(.accessibilityDenied) }
+        guard let pid = system.centerPID(), pid > 0 else { return inactive(.centerUnavailable) }
+        let now = system.uptime()
+        // Rebind periodically even on an unchanged PID. There is no receipt when
+        // Notification Center silently drops an AX subscription across a session change.
+        if subscription?.pid != pid || engine.health?.snapshot().notifAttached == false {
+            detach()
+        } else if now - subscribedAt < 900 {
+            report(.attached, trusted: true)
             return
         }
-        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui")
-        guard let nc = apps.first else {
-            reportHealth(axTrusted: true, attached: false)
-            return
+        guard let candidate = system.subscribe(pid, self) else { return inactive(.registrationFailed) }
+        guard candidate.count > 0 else {
+            candidate.cancel()
+            return inactive(.registrationFailed)
         }
-        if nc.processIdentifier == ncPid && observer != nil && kill(ncPid, 0) == 0 {
-            reportHealth(axTrusted: true, attached: true)
-            return
-        }
+        // Preserve deliveries already queued during a healthy same-process rotation.
+        subscription?.cancel()
+        subscription = candidate
+        subscribedAt = now
+        report(.attached, trusted: true)
+    }
 
-        if let oldObs = observer {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(oldObs), .defaultMode)
-            observer = nil
-        }
-        ncPid = nc.processIdentifier
+    static func registerNotifications(add: (CFString) -> AXError) -> Int {
+        let names = [kAXWindowCreatedNotification, kAXCreatedNotification, kAXLayoutChangedNotification]
+        return names.reduce(0) { $0 + (add($1 as CFString) == .success ? 1 : 0) }
+    }
+
+    private static func subscribeAX(pid: pid_t, sensor: NativeWeChatNotifSensor) -> Subscription? {
         var newObs: AXObserver?
-        let cb: AXObserverCallback = { _, element, _, refcon in
-            guard let refcon = refcon else { return }
+        let cb: AXObserverCallback = { source, element, _, refcon in
+            guard let refcon else { return }
             let watcher = Unmanaged<NativeWeChatNotifSensor>.fromOpaque(refcon).takeUnretainedValue()
+            guard watcher.subscription?.observer === source else { return }
+            guard watcher.system.accessibility(), !watcher.isPaused() else {
+                watcher.recheckAttachment()
+                return
+            }
             watcher.handleBannerElement(element)
             watcher.scanCurrentWindows()
         }
-        guard AXObserverCreate(ncPid, cb, &newObs) == .success, let obs = newObs else {
-            ncPid = 0
-            reportHealth(axTrusted: true, attached: false)
-            return
-        }
-        let appElem = AXUIElementCreateApplication(ncPid)
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        AXObserverAddNotification(obs, appElem, kAXWindowCreatedNotification as CFString, refcon)
-        AXObserverAddNotification(obs, appElem, kAXCreatedNotification as CFString, refcon)
-        AXObserverAddNotification(obs, appElem, kAXLayoutChangedNotification as CFString, refcon)
+        guard AXObserverCreate(pid, cb, &newObs) == .success, let obs = newObs else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        guard AXUIElementSetMessagingTimeout(app, 0.5) == .success else { return nil }
+        let refcon = Unmanaged.passUnretained(sensor).toOpaque()
+        let count = registerNotifications { AXObserverAddNotification(obs, app, $0, refcon) }
+        guard count > 0 else { return nil }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
-        observer = obs
-        reportHealth(axTrusted: true, attached: true)
+        return Subscription(pid: pid, count: count, observer: obs)
     }
 
     private func axString(_ el: AXUIElement, _ attr: String) -> String {
@@ -142,7 +222,9 @@ final class NativeWeChatNotifSensor {
     }
 
     private func scanCurrentWindows() {
-        guard ncPid > 0, !isPaused(), ChatAmbientPolicy.load(from: engine.dataDir).ambientNotifEnabled else { return }
+        guard let ncPid = subscription?.pid, !isPaused() else { return }
+        let policy = ChatAmbientPolicy.load(from: engine.dataDir)
+        guard policy.ambientNotifEnabled, policy.hasNotificationScope else { return }
         let appElem = AXUIElementCreateApplication(ncPid)
         var winsRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &winsRef) == .success,
@@ -156,16 +238,22 @@ final class NativeWeChatNotifSensor {
     }
 
     private func handleBannerElement(_ elem: AXUIElement) {
-        guard !isPaused() else { return }
+        guard subscription?.active == true, !isPaused() else { return }
         let policy = ChatAmbientPolicy.load(from: engine.dataDir)
-        guard policy.ambientNotifEnabled else { return }
+        guard policy.ambientNotifEnabled, policy.hasNotificationScope else { return }
 
         var rawLines: [String] = []
         collectStrings(elem, depth: 0, out: &rawLines)
-        guard let ev = bannerEvent(lines: rawLines, policy: policy) else { return }
-        Task { [engine, isPaused, onCaptureSummary] in
+        handleBannerLines(rawLines, policy: policy)
+    }
+
+    @discardableResult
+    func handleBannerLines(_ rawLines: [String], policy: ChatAmbientPolicy) -> Task<Void, Never>? {
+        guard subscription?.active == true, system.accessibility(),
+              let ev = bannerEvent(lines: rawLines, policy: policy) else { return nil }
+        return Task { [engine, isPaused, onCaptureSummary, trusted = system.accessibility, permit = deliveryPermit] in
             let permittedCheck = {
-                !isPaused() && policy == ChatAmbientPolicy.load(from: engine.dataDir)
+                permit.active && trusted() && !isPaused() && policy == ChatAmbientPolicy.load(from: engine.dataDir)
             }
             var created = await engine.ingestBatch([ev], while: permittedCheck)
             if created == nil && permittedCheck() {

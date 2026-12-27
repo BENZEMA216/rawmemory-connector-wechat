@@ -2,7 +2,7 @@
   "schema_version": 2,
   "id": "rawmemory-connector-wechat",
   "name": "微信连接器 (社区插件)",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connector-wechat",
@@ -162,7 +162,7 @@
       "--endpoint",
       "{workbench_url}"
     ],
-    "permissions_hint": "如需实时采集，请在 macOS 系统设置 → 隐私与安全性中向此独立插件进程授予「录屏」或「辅助功能」权限（主应用无需授予）。",
+    "permissions_hint": "通知横幅需要辅助功能，屏幕识别需要录屏权限，两项分开检查。在 macOS「隐私与安全性」中核对系统显示的请求者。由主应用启动和独立启动时可能不同。仅授权你确认的应用或助手，随后检查当前运行进程的状态。",
     "auto_start": false
   },
   "actions": [
@@ -189,7 +189,7 @@
     {
       "id": "request_permissions",
       "label": "检查 / 引导 macOS 系统权限",
-      "description": "触发独立插件进程的录屏与辅助功能权限提示",
+      "description": "请求录屏与辅助功能权限，实际请求者以系统提示为准",
       "command": [
         "bin/wechat-connector-helper",
         "--request-permissions"

@@ -304,7 +304,7 @@ final class HelperLifecycleAndBoundaryTests: XCTestCase {
         let healthURL = stateDir.appendingPathComponent("daemon_health.json")
 
         let tracker = DaemonHealthTracker(healthURL: healthURL)
-        _ = tracker.updatePermissions(screenCapture: true, accessibility: true, paused: false, notifAttached: true)
+        _ = tracker.updatePermissions(screenCapture: true, accessibility: true, paused: false, notification: .attached, subscriptions: 1)
         tracker.flushSync()
 
         // Both newly created parent directories must be owner-only 0o700.

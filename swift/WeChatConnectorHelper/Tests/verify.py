@@ -84,12 +84,13 @@ def verify(root: Path, binary: Path) -> None:
         finally:
             http.shutdown()
             thread.join()
-    assert paths == [ROUTE] * 6
+    assert paths == [ROUTE] * 7
     assert deliveries[:4] == [deliveries[0]] * 4
-    assert [len(ids) for ids in deliveries] == [3, 3, 3, 3, 1, 2]
+    assert [len(ids) for ids in deliveries] == [3, 3, 3, 3, 1, 2, 1]
     private = store.list_raw(agent=False, sources=["wechat"])
     counts = Counter(item["body_text"] for item in private)
-    assert counts == {"APPLE ALPHA": 3, "BLUE BERRY": 1, "PLUM PEAR": 1, "GREEN MELON": 1}, counts
+    assert counts == {"APPLE ALPHA": 3, "BLUE BERRY": 1, "PLUM PEAR": 1, "GREEN MELON": 1, "SYNTHETIC FIG": 1}, counts
+    assert [e["kind"] for e in private if e["body_text"] == "SYNTHETIC FIG"] == ["notification_message"]
 
     history = root / "fixture.csv"
     history.write_text(
@@ -103,14 +104,14 @@ def verify(root: Path, binary: Path) -> None:
         result = store.ingest_batch(batch)
         assert result["created"] == expected and result["existing"] == 2 - expected, result
     owner = store.list_raw(agent=False, sources=["wechat"])
-    assert len(owner) == 8
+    assert len(owner) == 9
     assert not store.list_raw(agent=True, sources=["wechat"])
     for item in owner:
         store.remember_from_agent(
             title="Synthetic " + item["id"], body=item["body_text"], kind="fact",
             evidence_ids=[item["id"]], author="owner", allow_local_only=True,
         )
-    assert len(store.list_memories(agent=False)) == 8
+    assert len(store.list_memories(agent=False)) == 9
     assert not store.list_memories(agent=True)
     markers = [*counts, "合成历史", "DRAFT HIDDEN", "SIDEBAR OTHER", "ORCHARD ROOM"]
     mobile = root / "mobile"
@@ -125,10 +126,10 @@ def verify(root: Path, binary: Path) -> None:
                 assert marker.encode() not in file.read_bytes()
     # Grant only the simulated live conversation. History from another source ID must stay private.
     session_id = private[0]["context"]["session_id"]
-    for allow, visible in [(True, 6), (False, 0)]:
+    for allow, visible in [(True, 7), (False, 0)]:
         reply = client.post("/api/channels/chat/allowlist",
                             json={"session_id": session_id, "source": "wechat", "allow": allow})
-        assert reply.status_code == 200 and reply.json()["updated_messages"] == 6
+        assert reply.status_code == 200 and reply.json()["updated_messages"] == 7
         assert len(store.list_raw(agent=True, sources=["wechat"])) == visible
         assert len(store.list_memories(agent=True)) == visible
         pack = store.get_context_pack(query="APPLE ALPHA", agent=True)
@@ -137,8 +138,8 @@ def verify(root: Path, binary: Path) -> None:
         mirror = b"".join(p.read_bytes() for p in mobile.rglob("*") if p.is_file())
         assert (b"APPLE ALPHA" in mirror) is allow
         assert "合成历史".encode() not in mirror
-    print("Scoped grant + revoke: agent-visible 0 -> 6 -> 0, mobile refreshed, archive excluded")
-    print("Hub counts 6 visible + 2 history, 8 owner memories, 0 Agent, 0 exported markers")
+    print("Scoped grant + revoke: agent-visible 0 -> 7 -> 0, mobile refreshed, archive excluded")
+    print("Hub counts 6 visible + 1 notification + 2 history, 9 owner memories, 0 Agent, 0 exported markers")
     print("Retries 503 / redirect blocked / short ACK / success, replay=0, second history import=0")
 
 

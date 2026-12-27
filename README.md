@@ -46,7 +46,7 @@
 - **收藏 / 订阅号消息** + 可选 **视频号文案 / 微信小程序**
 - **离线导出导入**：支持粘贴合并转发、WeFlow / Arkme / JSONL / CSV / TXT / ZIP
 
-## 0.4.7 采样范围
+## 0.4.8 采样范围
 
 高窗口中，助手会单独读取标题栏和消息区，优先按横向分隔线划分两块区域。找不到分隔线时，中间留出一段不识别的区域。标题为空、疑似乱码或命中排除规则时，跳过该帧。首条消息即使更靠左、恰好和已授权会话同名，也不能代替会话标题。自定义字体或极窄布局下，靠近边界的文字可能被跳过。
 
@@ -74,7 +74,23 @@
 3. **方式 C：下载 `.rmplugin` 本地拖拽上传**
    从本仓库 [Releases](https://github.com/BENZEMA216/rawmemory-connector-wechat/releases) 下载已发布的 .rmplugin 拖入上传区。
 
-安装完成后，左侧栏「社区连接器」自动出现入口；点右上角 **`设置` → `启动进程`** 并按提示在 macOS 系统设置里仅向独立插件二进制（`~/.local/share/context-hub-v2/plugins/rawmemory-connector-wechat/bin/wechat-connector-helper`）授予「录屏」或「辅助功能」权限。
+安装完成后，从左侧栏「社区连接器」进入「设置」，按需点击「启动进程」。
+
+## 通知恢复与验证
+
+1. 先在连接器设置中确认已启用「系统通知流实时捕获」，并选择需要收录的会话。全通知开关默认关闭。请勿为排障扩大收录范围。
+2. 确认 macOS 允许微信显示通知横幅，并检查专注模式和预览设置。此插件仅能处理系统实际显示、内容可识别且符合范围的消息。隐藏正文时不会恢复内容。
+3. 在[系统设置的辅助功能权限](https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac)中核对实际请求者。由 Raw Memory 启动助手时和独立运行时，macOS 显示的授权对象可能不同。仅向你确认过的应用或助手授权。OCR 的录屏权限不能替代通知横幅的辅助功能权限。诊断时以当前运行助手的状态为准，避免用另一个启动环境的权限代替。
+4. 助手每 30 秒重新检查权限和订阅，休眠或锁屏时停用，恢复后重新订阅。若 macOS 要求重启，按系统提示重新打开相应应用。授权恢复后请用一条新发的、可见的合成测试横幅验证。错过或隐藏的历史通知无法回补。
+5. 排障可查看插件状态目录的 `daemon_health.json`。该文件只含健康信息。核对心跳时间，确认当前进程仍在运行。`notif_state` 反映订阅状态，`notif_subscription_count` 记录本轮注册成功的事件类型数。`notif_unavailable_since_ms` 是当前进程首次连续观察到故障的 Unix 毫秒数，暂停、停用或恢复后为 0。它无法确定哪条通知实际漏收。
+
+| 通知状态 | 判断 |
+| --- | --- |
+| `starting` / `paused` | 正在启动、暂停、休眠或锁屏 |
+| `disabled` / `no_scope` | 开关关闭或配置不可用，或当前未选任何通知范围 |
+| `accessibility_denied` | 运行助手缺少辅助功能授权 |
+| `center_unavailable` / `registration_failed` | 未找到通知中心进程，或事件订阅失败。助手会自动重试 |
+| `attached` | 至少有一类事件订阅成功。请结合 `last_notif_at_ms` 核对最近实际新增记录。OCR 成功或仅订阅成功不会推进此时间 |
 
 ## 本地从源码构建与重新打包
 
@@ -87,12 +103,12 @@ CODESIGN_IDENTITY="$LOCAL_SIGNING_IDENTITY" ./scripts/build_plugin.sh
 ```
 
 构建完成后将在 `dist/` 产出：
-- `rawmemory-connector-wechat-v0.4.7.rmplugin`（本地构建产物，发布前需校验）
+- `rawmemory-connector-wechat-v0.4.8.rmplugin`（本地构建产物，发布前需校验）
 - `registry-entry.json`（含 SHA-256，可直接提交 PR 到社区目录仓库的 `registry.json`）
 
 ## 验证
 
-在 macOS 14+、Xcode 和已准备好的 Raw Memory 开发环境中，使用该环境的 Python 运行 `swift/WeChatConnectorHelper/Tests/verify.py`。验证器编译排除主程序的独立 Swift 探针，给 Apple Vision 输入内存合成图，数据只发送到随机端口的本机测试服务。验证器注入 503、重定向和不完整回执，检查重试、重复画面、滚动、同文消息、历史重导、Agent 可见性和移动镜像撤销。测试服务以临时目录启动 Workbench，无需屏幕、辅助功能或真实账号。
+在 macOS 14+、Xcode 和已准备好的 Raw Memory 开发环境中，使用该环境的 Python 运行 `swift/WeChatConnectorHelper/Tests/verify.py`。验证器编译排除主程序的独立 Swift 探针，给 Apple Vision 输入内存合成图，数据只发送到随机端口的本机测试服务。验证器模拟通知权限拒绝、恢复和撤回，检查同一条横幅只入库一次。它还注入 503、重定向和不完整回执，检查重试、重复画面、滚动、同文消息、历史重导、Agent 可见性和移动镜像撤销。测试服务以临时目录启动 Workbench，无需屏幕、辅助功能或真实账号。
 
 实机验收另行记录 macOS 与客户端版本、起止时间、采样间隔和每个采样时刻可见的测试标记。仅在用户指定的唯一标题纯测试会话进行。关闭通知和其他采集面，逐次验证前台、换会话、最小化、锁屏、恢复、滚动与重播。统计预期、实际、重复、漏收，以及侧栏、草稿和其他会话的意外命中数。确认恢复后的新消息属于新片段。重复导入同一份选定的脱敏历史，核对第二次新增为零。校准报告只保留计数，不留截图和姓名。
 

@@ -179,6 +179,7 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         if nowSuspended {
             isWeChatActive = false
             ocrSensor.stop()
+            notifSensor.stop()
             suspendRefreshTimer()
             return
         }
@@ -186,6 +187,7 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         syncRefreshTimerState()
         isWeChatActive = false
         if startSensors {
+            notifSensor.start()
             refreshHealthAndSensors()
         }
         if wasSuspended {

@@ -292,6 +292,31 @@ struct ControlledCapture {
             check(await engine.ingestBatch([banner], while: { true }) == 0)
             check(await engine.ingestBatch(scroll, while: { true }) == 1)
             check(await engine.ingestBatch(repeated, while: { true }) == 2)
+
+            // Only the OS boundary is synthetic. Exercise the real delivery, ACK, and dedup path.
+            var trusted = false
+            var added = 0
+            let recovery = NativeWeChatNotifSensor(
+                engine: EngineManager(dataDir: root, baseURL: engine.baseURL, health: tracker),
+                isPaused: paused, onCaptureSummary: { _, count in added += count },
+                system: .init(
+                    accessibility: { trusted }, screenCapture: { true }, centerPID: { 42 },
+                    subscribe: { pid, _ in NativeWeChatNotifSensor.Subscription(pid: pid, count: 1) }
+                )
+            )
+            recovery.start()
+            defer { recovery.stop() }
+            let lines = ["微信", title, "SYNTHETIC FIG"]
+            check(recovery.handleBannerLines(lines, policy: policy) == nil)
+            check(tracker.snapshot().notifState == .accessibilityDenied)
+            trusted = true
+            recovery.recheckAttachment()
+            check(tracker.snapshot().notifAttached && tracker.snapshot().lastNotifAtMs == 0)
+            await recovery.handleBannerLines(lines, policy: policy)?.value
+            await recovery.handleBannerLines(lines, policy: policy)?.value
+            check(added == 1 && tracker.snapshot().lastNotifAtMs > 0, "recovered banner delivered exactly once")
+            trusted = false
+            check(recovery.handleBannerLines(["微信", title, "REVOKED"], policy: policy) == nil)
             try write(#"{"paused":true}"#, pause)
             check(await engine.ingestBatch(events, while: { true }) == nil)
         }
