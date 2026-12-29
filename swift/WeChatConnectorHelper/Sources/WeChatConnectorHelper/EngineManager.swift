@@ -123,15 +123,34 @@ struct ChatAmbientPolicy: Equatable {
         return (sid, display, name)
     }
 
-    func resolvePrivacy(sessionID: String, sessionName: String) -> (tier: String, project: String?) {
+    func resolvePrivacy(sessionID: String, sessionName: String,
+                        observedTitle: String? = nil) -> (tier: String, project: String?) {
         let key = Self.canonicalSessionKey(for: sessionName)
         let allowed = allowSessions.contains(sessionID)
             || allowSessions.contains(sessionName)
             || allowSessions.contains(where: { Self.canonicalSessionKey(for: $0) == key })
         let project = projectMap[sessionID] ?? projectMap[sessionName]
-        guard allowed else { return ("local_only", project) }
-        let tier = sessionTiers[sessionID] ?? sessionTiers[sessionName] ?? defaultAllowedTier
-        return (["shareable", "redacted"].contains(tier) ? tier : "local_only", project)
+        guard allowed, !isTitleExcluded(sessionName), !isTitleExcluded(observedTitle ?? sessionName) else {
+            return ("local_only", project)
+        }
+        // A link, display-name edit or OCR spacing change cannot cancel a
+        // tighter restriction. Alternate keys can narrow but never grant.
+        var tier = sessionTiers[sessionID] ?? sessionTiers[sessionName] ?? defaultAllowedTier
+        guard ["shareable", "redacted"].contains(tier) else { return ("local_only", project) }
+        if !sessionTiers.isEmpty {
+            let observed = observedTitle ?? sessionName
+            let originalID = Self.canonicalSessionID(for: observed)
+            let titles = Set([key, Self.canonicalSessionKey(for: observed)])
+            for (name, limit) in sessionTiers where
+                name == sessionID || name == originalID || titles.contains(Self.canonicalSessionKey(for: name)) {
+                switch limit {
+                case "shareable": break
+                case "redacted": tier = "redacted"
+                default: return ("local_only", project)
+                }
+            }
+        }
+        return (tier, project)
     }
 
     func isTitleExcluded(_ title: String) -> Bool {

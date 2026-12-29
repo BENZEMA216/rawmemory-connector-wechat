@@ -32,16 +32,18 @@ def verify(root: Path, binary: Path) -> None:
     for key in list(os.environ):
         if key.startswith(("RAW_MEMORY_", "CONTEXT_HUB_", "XDG_")):
             del os.environ[key]
-    os.environ["HOME"] = str(root)
+    os.environ.update(HOME=str(root), CFFIXED_USER_HOME=str(root), TMPDIR=str(root))
     from context_collectors.chat import parse_chat_export_file
     from context_eval.workbench import create_workbench_app
+    from context_hub.api import create_app
+    from context_hub.delivery import external_delivery
     from context_hub.mobile_export import export_mobile_snapshot
-    from context_hub.store import HubStore
+    from context_hub.store import HubStore, HubStoreError
     from fastapi.testclient import TestClient
 
     data = root / "data"
     store = HubStore(data)
-    client = TestClient(create_workbench_app(data))
+    client = TestClient(create_workbench_app(data, enable_plugin_scheduler=False, allow_collector_probes=False))
     deliveries = []
     paths = []
 
@@ -92,6 +94,10 @@ def verify(root: Path, binary: Path) -> None:
     assert counts == {"APPLE ALPHA": 3, "BLUE BERRY": 1, "PLUM PEAR": 1, "GREEN MELON": 1, "SYNTHETIC FIG": 1}, counts
     assert [e["kind"] for e in private if e["body_text"] == "SYNTHETIC FIG"] == ["notification_message"]
 
+    # Choosing a title is capture consent, not a grant to an Agent.
+    assert len({e["context"]["session_id"] for e in private}) == 1
+    assert all(e["privacy"]["tier"] == "local_only" and e["privacy"]["locked"] for e in private)
+    assert not store.list_raw(agent=True, sources=["wechat"])
     history = root / "fixture.csv"
     history.write_text(
         "时间,发送者,类型,内容\n"
@@ -99,47 +105,106 @@ def verify(root: Path, binary: Path) -> None:
         "2026-11-26 15:01:00,我,文本,合成历史黄香蕉\n", encoding="utf-8-sig",
     )
     for expected in [2, 0]:
-        batch = parse_chat_export_file(history, platform_hint="wechat")
+        batch = parse_chat_export_file(history, platform_hint="wechat", manual_import=True, require_complete=True)
         assert len(batch) == 2
         result = store.ingest_batch(batch)
         assert result["created"] == expected and result["existing"] == 2 - expected, result
     owner = store.list_raw(agent=False, sources=["wechat"])
     assert len(owner) == 9
-    assert not store.list_raw(agent=True, sources=["wechat"])
-    for item in owner:
+    assert all(e["privacy"].get("device_bound") is True for e in owner)
+    imported = [e for e in owner if e["kind"] == "message"]
+    assert len(imported) == 2 and all(e["privacy"]["tier"] == "shareable" for e in imported)
+    history_id = imported[0]["context"]["session_id"]
+    assert history_id != private[0]["context"]["session_id"]
+    assert not parse_chat_export_file(history, platform_hint="wechat", manual_import=True,
+                                      allowlist={"exclude_sessions": [history_id]})
+
+    # Locked evidence cannot be turned into shared Markdown, even by a
+    # legacy caller that supplies allow_local_only. Never write raw IDs into text.
+    def remember(item, serial):
         store.remember_from_agent(
-            title="Synthetic " + item["id"], body=item["body_text"], kind="fact",
+            title=f"Synthetic observation {serial}", body=item["body_text"], kind="fact",
             evidence_ids=[item["id"]], author="owner", allow_local_only=True,
         )
-    assert len(store.list_memories(agent=False)) == 9
-    assert not store.list_memories(agent=True)
+
+    for index, item in enumerate(private):
+        try:
+            remember(item, index)
+        except HubStoreError as err:
+            assert err.status == 403
+        else:
+            raise AssertionError("Locked conversation entered shared Markdown")
+    assert not store.list_memories(agent=False)
+    for index, item in enumerate(imported):
+        remember(item, index)
+    assert len(store.list_memories(agent=False)) == 2
+
+    # Workbench no longer supports the old whole-session permission switch.
+    # Use the Hub's owner-only per-event endpoint and a distinct device token.
+    hub = create_app(data, allow_loopback_owner=False)
+    api = TestClient(hub)
+    device = {"Authorization": "Bearer " + hub.state.agent_token}
+    owner_auth = {"Authorization": "Bearer " + hub.state.owner_token}
+    chosen, = [e for e in private if e["kind"] == "notification_message"]
+    path = f"/api/v2/events/{chosen['id']}"
     markers = [*counts, "合成历史", "DRAFT HIDDEN", "SIDEBAR OTHER", "ORCHARD ROOM"]
     mobile = root / "mobile"
-    export_mobile_snapshot(store, mobile)
-    for marker in markers:
-        pack = store.get_context_pack(query=marker, agent=True)
-        assert pack.pop("query") == marker  # input echo, not retrieved content
-        assert not any(pack[key] for key in ("memories", "episodes", "raw_evidence"))
-        assert marker not in json.dumps(pack, ensure_ascii=False)
-        for file in mobile.rglob("*"):
-            if file.is_file():
-                assert marker.encode() not in file.read_bytes()
-    # Grant only the simulated live conversation. History from another source ID must stay private.
-    session_id = private[0]["context"]["session_id"]
-    for allow, visible in [(True, 7), (False, 0)]:
-        reply = client.post("/api/channels/chat/allowlist",
-                            json={"session_id": session_id, "source": "wechat", "allow": allow})
-        assert reply.status_code == 200 and reply.json()["updated_messages"] == 7
-        assert len(store.list_raw(agent=True, sources=["wechat"])) == visible
-        assert len(store.list_memories(agent=True)) == visible
-        pack = store.get_context_pack(query="APPLE ALPHA", agent=True)
-        assert ("APPLE ALPHA" in pack["rendered_markdown"]) is allow
+
+    def pack_text(query: str) -> str:
+        pack = store.get_context_pack(query=query, agent=True)
+        assert pack.pop("query") == query
+        return json.dumps(pack, ensure_ascii=False)
+
+    def check_audience(granted: bool) -> None:
+        expected = {e["id"] for e in imported}
+        if granted:
+            expected.add(chosen["id"])
+        visible = store.list_raw(agent=True, sources=["wechat"])
+        assert {e["id"] for e in visible} == expected
+        assert all(e["privacy"].get("device_bound") is True for e in visible)
+        cards = store.list_memories(agent=True)
+        assert len(cards) == len(expected) and {m["evidence_ids"][0] for m in cards} == expected
+        for e in owner:
+            status = api.get(f"/api/v2/events/{e['id']}", headers=device).status_code
+            assert status == (200 if e["id"] in expected else 404)
+        assert "合成历史" in pack_text("合成历史")
+        assert ("SYNTHETIC FIG" in pack_text("SYNTHETIC FIG")) is granted
+        blocked = set(markers) - {"合成历史"}
+        if granted:
+            blocked -= {"SYNTHETIC FIG", "ORCHARD ROOM"}
+        for marker in markers:
+            result = pack_text(marker)
+            assert not any(text in result for text in blocked)
+        # Even a per-event owner grant leaves the device ceiling intact.
+        with external_delivery():
+            assert not store.list_raw(agent=True, sources=["wechat"])
+            assert not store.list_memories(agent=True)
+            for marker in markers:
+                result = pack_text(marker)
+                assert not any(m in result for m in markers)
         export_mobile_snapshot(store, mobile)
         mirror = b"".join(p.read_bytes() for p in mobile.rglob("*") if p.is_file())
-        assert (b"APPLE ALPHA" in mirror) is allow
-        assert "合成历史".encode() not in mirror
-    print("Scoped grant + revoke: agent-visible 0 -> 7 -> 0, mobile refreshed, archive excluded")
-    print("Hub counts 6 visible + 1 notification + 2 history, 9 owner memories, 0 Agent, 0 exported markers")
+        assert not any(m.encode() in mirror for m in markers)
+
+    for allow in (True, False):
+        reply = client.post("/api/channels/chat/allowlist", json={
+            "session_id": chosen["context"]["session_id"], "source": "wechat", "allow": allow,
+        })
+        assert reply.status_code == 410
+        assert len(store.list_raw(agent=True, sources=["wechat"])) == 2
+    assert api.patch(path + "/privacy", json={"tier": "shareable"}, headers=device).status_code == 403
+    check_audience(False)
+    assert api.patch(path + "/privacy", json={"tier": "shareable"}, headers=owner_auth).status_code == 200
+    remember(chosen, 2)
+    check_audience(True)
+    assert api.patch(path + "/privacy", json={"tier": "local_only"}, headers=owner_auth).status_code == 200
+    check_audience(False)
+    api.close()
+    client.close()
+    store.close()
+    print("Scoped owner change: local Agent records and derived memories 2 -> 3 -> 2, external/mobile leaks=0")
+    print("Hub counts 6 screen + 1 notification locked, 2 imported device-bound, 7 private Markdown writes denied")
+    print("Legacy session controls=410, device self-grant=403, other conversations unchanged")
     print("Retries 503 / redirect blocked / short ACK / success, replay=0, second history import=0")
 
 

@@ -339,7 +339,8 @@ final class NativeWeChatNotifSensor {
         let finalName = resolved.name
         engine.rememberKnownSession(sid: sid, name: resolved.policyName)
 
-        let (tier, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: resolved.policyName)
+        let (tier, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: resolved.policyName,
+                                                 observedTitle: rawTitle)
         let tsMs = Int64(nowSec * 1000.0)
         // 10-minute bucket ensures un-dismissed banners staying in Notification Center hash to the same source_id
         let tenMinBucket = tsMs / 600_000

@@ -935,7 +935,8 @@ final class NativeWeChatOCRSensor {
         let sid = resolved.sid
         engine.rememberKnownSession(sid: sid, name: resolved.policyName)
         let isGroup = rawTitle.range(of: #"[（(]\d+[）)]$"#, options: .regularExpression) != nil
-        let (tier, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: resolved.policyName)
+        let (tier, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: resolved.policyName,
+                                                 observedTitle: rawTitle)
 
         chatObs.sort { (-($0.y * 1000).rounded(), $0.x) < (-($1.y * 1000).rounded(), $1.x) }
 

@@ -96,7 +96,14 @@ struct ControlledCapture {
         byID.allowSessions = ["a"]
         check(byID.isTitleAllowedForOCR(title, sid: "a"))
         check(byID.isTitleAllowedForNotif(title, sid: "a"))
-        byID.sessionTiers["a"] = "private"
+        check(byID.resolvePrivacy(sessionID: "a", sessionName: title).tier == "shareable")
+        byID.sessionTiers = ["a": "shareable", "orchardroom": "local_only"]
+        check(byID.resolvePrivacy(sessionID: "a", sessionName: title).tier == "local_only")
+        byID.sessionTiers = ["a": "shareable", "Orchard Room": "redacted"]
+        check(byID.resolvePrivacy(sessionID: "a", sessionName: title).tier == "redacted")
+        byID.sessionTiers = [ChatAmbientPolicy.canonicalSessionID(for: title): "local_only"]
+        check(byID.resolvePrivacy(sessionID: "a", sessionName: "ALIAS", observedTitle: title).tier == "local_only")
+        byID.sessionTiers = ["a": "private"]
         check(byID.resolvePrivacy(sessionID: "a", sessionName: title).tier == "local_only")
         byID.ambientExcludeTitles.insert(ChatAmbientPolicy.canonicalSessionKey(for: title))
         check(!byID.isTitleAllowedForOCR(title, sid: "a"))
@@ -179,6 +186,20 @@ struct ControlledCapture {
         check(notif.bannerEvent(lines: ["Other", "微信", title, "private"], policy: policy) == nil)
         let banner = notif.bannerEvent(lines: ["微信", title, "APPLE ALPHA"], policy: policy)!
         check(notif.bannerEvent(lines: ["微信，ORCHARD ROOM，APPLE ALPHA"], policy: policy) != nil)
+        var all = policy
+        all.ocrCaptureAllLocalOnly = true
+        all.notifCaptureAllLocalOnly = true
+        check(all.isTitleAllowedForOCR("OTHER ROOM") && all.isTitleAllowedForNotif("OTHER ROOM"))
+        let other = notif.bannerEvent(lines: ["微信", "OTHER ROOM", "PRIVATE NOTICE"], policy: all)
+        check((other?["privacy"] as? [String: Any])?["tier"] as? String == "local_only")
+        var granted = policy
+        granted.allowSessions = ["orchardroom"]
+        let approved = notif.bannerEvent(lines: ["微信", title, "ALLOWED NOTICE"], policy: granted)
+        check((approved?["privacy"] as? [String: Any])?["tier"] as? String == "shareable")
+        granted.sessionTiers = ["orchardroom": "local_only"]
+        let restricted = notif.bannerEvent(lines: ["微信", title, "LOCKED NOTICE"], policy: granted)
+        check((restricted?["privacy"] as? [String: Any])?["locked"] as? Bool == true)
+        check((restricted?["privacy"] as? [String: Any])?["tier"] as? String == "local_only")
 
         // Verify recall, quoted reply, attachment metadata, ordering, content_hash, watchdog & health tracker
         check(((events[0]["provenance"] as? [String: String])?["content_hash"])?.count == 16, "content_hash")

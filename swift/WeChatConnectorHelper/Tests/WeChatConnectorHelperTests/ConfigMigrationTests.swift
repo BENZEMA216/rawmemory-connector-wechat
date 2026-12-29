@@ -71,6 +71,37 @@ final class ConfigMigrationTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: legacy, encoding: .utf8), legacyJSON)
     }
 
+    func testLinkedSessionCannotDropOriginalTitleRestrictionOrInheritAGrant() throws {
+        let root = try makeTempRoot()
+        let legacy = ChatAmbientPolicy.legacyConfigURL(in: root)
+        try write("""
+        {
+            "allow_sessions": ["archive"],
+            "session_aliases": {"orchardroom": "archive"},
+            "session_display_names": {"archive": "Renamed"},
+            "session_tiers": {"archive": "shareable", "Orchard Room": "local_only"}
+        }
+        """, to: legacy)
+        let title = "ORCHARD ROOM"
+        for _ in 0..<2 { // Check the migrated configuration and its reload.
+            var policy = ChatAmbientPolicy.load(from: root)
+            let session = try XCTUnwrap(policy.resolveSession(for: title, knownSessions: []))
+            XCTAssertEqual(session.sid, "archive")
+            XCTAssertEqual(session.policyName, "Renamed")
+            func tier() -> String {
+                policy.resolvePrivacy(sessionID: session.sid, sessionName: session.policyName,
+                                      observedTitle: title).tier
+            }
+            XCTAssertEqual(tier(), "local_only")
+            policy.sessionTiers["Orchard Room"] = "redacted"
+            XCTAssertEqual(tier(), "redacted")
+            policy.sessionTiers["Orchard Room"] = "shareable"
+            XCTAssertEqual(tier(), "shareable")
+            policy.allowSessions.removeAll()
+            XCTAssertEqual(tier(), "local_only")
+        }
+    }
+
     func testLegacyConfigMigratesAtomicallyWithoutRemovingLegacy() throws {
         let root = try makeTempRoot()
         let canonical = ChatAmbientPolicy.canonicalConfigURL(in: root)
