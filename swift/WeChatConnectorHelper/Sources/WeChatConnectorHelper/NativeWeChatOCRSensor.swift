@@ -98,8 +98,11 @@ final class NativeWeChatOCRSensor {
     private var lastPolicy: ChatAmbientPolicy?
     private var lastSample: TimeInterval?
 
-    func interrupt() {
+    func interrupt(onlyIfCurrent generation: UInt64? = nil) {
         let staleTask: Task<Void, Never>? = stateLock.withLock {
+            // A timed-out capture may finish after the watchdog started a
+            // replacement. Its defer must not cancel the replacement task.
+            if let generation, generation != epoch { return nil }
             epoch &+= 1
             lastWindow = nil
             lastSample = nil
@@ -154,13 +157,13 @@ final class NativeWeChatOCRSensor {
     /// Run a synthetic capture pass through the same `inFlight` / `activeCaptureID` / `interrupt()` lifecycle.
     func runLifecycleProbeForTesting(work: @escaping @Sendable () async -> Void) async {
         let now = ProcessInfo.processInfo.systemUptime
-        let passID: UInt64 = stateLock.withLock {
+        let (generation, passID): (UInt64, UInt64) = stateLock.withLock {
             nextCaptureID &+= 1
             let pid = nextCaptureID
             inFlight = true
             inFlightStartedAt = now
             activeCaptureID = pid
-            return pid
+            return (epoch, pid)
         }
         engine.health?.setOcrInFlight(true)
         let task = Task { [weak self] in
@@ -178,7 +181,7 @@ final class NativeWeChatOCRSensor {
             }
             await work()
             // Mimic unaccepted runCapturePass defer calling interrupt() before returning.
-            self.interrupt()
+            self.interrupt(onlyIfCurrent: generation)
         }
         stateLock.withLock {
             if activeCaptureID == passID && inFlight {
@@ -330,7 +333,7 @@ final class NativeWeChatOCRSensor {
     private func runCapturePass(policy: ChatAmbientPolicy, force: Bool, window: UInt32, generation: UInt64) async {
         let stillPermitted = { [self] in permitted(policy, window: window, generation: generation) }
         var accepted = false
-        defer { if !accepted { interrupt() } }
+        defer { if !accepted { interrupt(onlyIfCurrent: generation) } }
         let timeoutSec = captureTimeoutSeconds
         do {
             let contentBox = try await AsyncTimeout.run(seconds: timeoutSec, stage: "shareable_content") {
@@ -376,6 +379,7 @@ final class NativeWeChatOCRSensor {
             let floor = surface == .chat ? inputBoundary(cgImage: image, paneLeft: paneLeft) : 0.06
             let frame = computeFrameHash(cgImage: image, paneLeft: paneLeft, heightRatio: 1 - floor)
             if !force, !frame.isEmpty, getFrameHash(for: window) == frame {
+                engine.health?.recordRead(.unchanged)
                 stateLock.withLock { continuity.observeUnchanged(now: ProcessInfo.processInfo.systemUptime) }
                 accepted = true
                 return
@@ -383,7 +387,10 @@ final class NativeWeChatOCRSensor {
 
             let built: (String, [[String: Any]])?
             if surface == .chat {
-                guard let header = try readChatHeader(image, paneLeft: paneLeft) else { return }
+                guard let header = try readChatHeader(image, paneLeft: paneLeft) else {
+                    engine.health?.recordRead(.noCandidates)
+                    return
+                }
                 if genericTitle, ["订阅号消息", "收藏", "收藏详情"].contains(header.label) {
                     guard policy.captureFavoritesEnabled else { return }
                     stateLock.withLock { continuity.interrupt() }
@@ -406,9 +413,14 @@ final class NativeWeChatOCRSensor {
                 default: return
                 }
             }
-            guard let (label, events) = built, !events.isEmpty, stillPermitted(),
-                  let created = await engine.ingestBatch(events, while: stillPermitted),
-                  stillPermitted() else { return }
+            guard stillPermitted() else { return }
+            guard let (label, events) = built, !events.isEmpty else {
+                engine.health?.recordRead(.noCandidates)
+                return
+            }
+            let result = await engine.ingestBatch(events, while: stillPermitted)
+            engine.health?.recordOutcome(.ocr, candidates: events.count, created: result)
+            guard let created = result, stillPermitted() else { return }
             accepted = stateLock.withLock {
                 guard epoch == generation else { return false }
                 lastFrameHashes[window] = frame
@@ -424,6 +436,7 @@ final class NativeWeChatOCRSensor {
         } catch is CancellationError {
             // Cancelled cleanly by interrupt or foreground switch.
         } catch {
+            engine.health?.recordRead(.error)
             // An unreadable window breaks continuity. Retry from a fresh frame on the next tick.
         }
     }

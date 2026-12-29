@@ -284,6 +284,15 @@ final class DaemonHealthTracker: @unchecked Sendable {
         var notifSubscriptionCount = 0
         var notifUnavailableSinceMs: Int64 = 0
         var notifAttached: Bool { notifState == .attached && notifSubscriptionCount > 0 }
+        // Counts since process start. Count a candidate only once after
+        // retries finish. Neither an empty read nor a duplicate is a new row.
+        var ocrAttempts = 0
+        var ocrUnchanged = 0
+        var ocrNoCandidates = 0
+        var ocrReadErrors = 0
+        var lastOcrAttemptMs: Int64 = 0
+        var notifCandidates = 0, notifCreated = 0, notifUnconfirmed = 0
+        var ocrCandidates = 0, ocrCreated = 0, ocrUnconfirmed = 0
         var ocrInFlight: Bool = false
         var ocrTimeouts: Int = 0
         var ocrWatchdogResets: Int = 0
@@ -306,6 +315,17 @@ final class DaemonHealthTracker: @unchecked Sendable {
                 "notif_state": notifState.rawValue,
                 "notif_subscription_count": notifSubscriptionCount,
                 "notif_unavailable_since_ms": notifUnavailableSinceMs,
+                "ocr_attempts": ocrAttempts,
+                "last_ocr_attempt_ms": lastOcrAttemptMs,
+                "ocr_unchanged": ocrUnchanged,
+                "ocr_no_candidates": ocrNoCandidates,
+                "ocr_read_errors": ocrReadErrors,
+                "notif_candidates": notifCandidates,
+                "notif_created": notifCreated,
+                "notif_unconfirmed": notifUnconfirmed,
+                "ocr_candidates": ocrCandidates,
+                "ocr_created": ocrCreated,
+                "ocr_unconfirmed": ocrUnconfirmed,
                 "ocr_in_flight": ocrInFlight,
                 "ocr_timeouts": ocrTimeouts,
                 "ocr_watchdog_resets": ocrWatchdogResets,
@@ -412,8 +432,44 @@ final class DaemonHealthTracker: @unchecked Sendable {
         return (snap, logLine)
     }
 
+    enum Channel { case ocr, notification }
+    enum ReadOutcome { case unchanged, noCandidates, error }
+
+    func recordRead(_ outcome: ReadOutcome) {
+        lock.withLock {
+            switch outcome {
+            case .unchanged: state.ocrUnchanged += 1
+            case .noCandidates: state.ocrNoCandidates += 1
+            case .error: state.ocrReadErrors += 1
+            }
+        }
+    }
+
+    /// A nil result includes permission changes and failed acknowledgements.
+    /// This is an observation of the delivery boundary, not an upstream total.
+    func recordOutcome(_ channel: Channel, candidates: Int, created: Int?) {
+        guard candidates > 0 else { return }
+        let valid = created.flatMap { (0...candidates).contains($0) ? $0 : nil }
+        lock.withLock {
+            switch channel {
+            case .notification:
+                state.notifCandidates += candidates
+                state.notifCreated += valid ?? 0
+                if valid == nil { state.notifUnconfirmed += candidates }
+            case .ocr:
+                state.ocrCandidates += candidates
+                state.ocrCreated += valid ?? 0
+                if valid == nil { state.ocrUnconfirmed += candidates }
+            }
+        }
+    }
+
     func setOcrInFlight(_ active: Bool) {
         lock.withLock {
+            if active && !state.ocrInFlight {
+                state.ocrAttempts += 1
+                state.lastOcrAttemptMs = Self.nowMs()
+            }
             state.ocrInFlight = active
             state.heartbeatAtMs = Self.nowMs()
         }

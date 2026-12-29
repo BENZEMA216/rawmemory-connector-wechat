@@ -263,6 +263,7 @@ final class NativeWeChatNotifSensor {
                     created = await engine.ingestBatch([ev], while: permittedCheck)
                 }
             }
+            engine.health?.recordOutcome(.notification, candidates: 1, created: created)
             if let created, created > 0 {
                 engine.health?.recordCaptureSuccess(channel: "notif")
                 await MainActor.run { onCaptureSummary("notification", created) }

@@ -92,6 +92,14 @@
 | `center_unavailable` / `registration_failed` | 未找到通知中心进程，或事件订阅失败。助手会自动重试 |
 | `attached` | 至少有一类事件订阅成功。请结合 `last_notif_at_ms` 核对最近实际新增记录。OCR 成功或仅订阅成功不会推进此时间 |
 
+### 如何判断采集在哪一步停止
+
+`daemon_health.json` 的计数从本次助手进程启动开始。先确认心跳、权限和订阅状态，再核对下列变化。
+
+- `ocr_attempts` 与 `last_ocr_attempt_ms` 记录进入识别流程的次数及最近时间。相同画面、未找到候选、读取错误分别记入 `ocr_unchanged`、`ocr_no_candidates`、`ocr_read_errors`。取消或策略变化可能使一次尝试提前结束。
+- `notif_` 和 `ocr_` 分别统计通知与识别。每批结束重试后，`candidates` 记入候选条数，`created` 只记服务确认的新增条数。无法确认结果的候选进入 `unconfirmed`。成功去重可能使新增为零。
+- 计数不包含联系人、正文或窗口名。助手没有设备全部消息的独立清单，不能据此计算历史漏采率。旧任务超时后返回时不会中断接替它的新任务。
+
 ## 本地从源码构建与重新打包
 
 ```bash
