@@ -8,6 +8,10 @@ struct SupplementResult {
     let created: Int
     let skipped: Int
     var ok: Bool { status == "ok" || status == "unchanged" }
+    /// Non-error non-write statuses (`busy`, `disabled`, `paused`) stay `ok == false`
+    /// so delivery caches never treat them as written, without counting as failures.
+    var failed: Bool { !ok && !["busy", "disabled", "paused"].contains(status) }
+    var retryable: Bool { status == "busy" }
     static let unavailable = SupplementResult(status: "unavailable", created: 0, skipped: 0)
 
     static func decode(_ data: Data) -> Self? {
@@ -16,11 +20,12 @@ struct SupplementResult {
         let state = obj["status"] as? String
         guard let state, ["ok", "disabled", "paused", "busy", "blocked", "unavailable",
                           "permission_required", "partial", "degraded", "unchanged", "config_invalid",
-                          "source_unavailable", "hub_unavailable", "access_denied", "error",
-                          "concurrent_change"].contains(state) else { return nil }
+                          "source_missing", "source_unavailable", "hub_unavailable", "access_denied",
+                          "error", "concurrent_change"].contains(state) else { return nil }
         func count(_ field: String) -> Int? {
             guard let value = obj[field] else { return 0 }
             guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+                  !CFNumberIsFloatType(n),
                   let i = value as? Int, (0...10_000_000).contains(i) else { return nil }
             return i
         }
@@ -32,6 +37,8 @@ struct SupplementResult {
 /// These operations require the owner's installed Hub runtime. Never execute
 /// anything selected by a configuration file, the data-dir argument, or PATH.
 enum LocalSupplement {
+    private static let pluginID = "rawmemory-connector-wechat"
+
     enum Job: String {
         case catchup, sidebar, archive
         var script: String {
@@ -43,22 +50,108 @@ enum LocalSupplement {
         }
     }
 
+    struct Layout {
+        let hub: URL
+        let helper: URL
+        let python: URL
+        let scriptsDir: URL
+        let executable: URL?
+
+        static var installed: Layout {
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            let hub = home.appendingPathComponent(".local/share/context-hub-v2")
+            let plugin = hub.appendingPathComponent("plugins/rawmemory-connector-wechat")
+            return Layout(
+                hub: hub,
+                helper: plugin.appendingPathComponent("bin/wechat-connector-helper"),
+                python: hub.appendingPathComponent("runtime/bin/python"),
+                scriptsDir: plugin.appendingPathComponent("maintenance"),
+                executable: Bundle.main.executableURL
+            )
+        }
+    }
+
     static func personalMode(_ root: URL) -> Bool {
-        struct Mode: Decodable { let version: Int; let enabled: Bool }
-        guard case .loaded(let data) = CaptureBoundary.readSmallFile(at: root.appendingPathComponent("personal_mode.json")),
-              data.count <= 4096, let m = try? JSONDecoder().decode(Mode.self, from: data) else { return false }
-        return m.version == 1 && m.enabled
+        let path = root.appendingPathComponent("personal_mode.json")
+        var info = stat()
+        guard lstat(path.path, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
+              info.st_uid == getuid(),
+              case .loaded(let data) = CaptureBoundary.readSmallFile(at: path),
+              data.count <= 4096,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(obj.keys) == ["version", "enabled"],
+              let version = obj["version"] as? NSNumber,
+              CFGetTypeID(version) != CFBooleanGetTypeID(), !CFNumberIsFloatType(version),
+              version.intValue == 1,
+              let enabled = obj["enabled"] as? NSNumber,
+              CFGetTypeID(enabled) == CFBooleanGetTypeID()
+        else { return false }
+        return enabled.boolValue
+    }
+
+    static func pluginApproved(_ root: URL) -> Bool {
+        let pluginsDir = root.appendingPathComponent("plugins")
+        var dirInfo = stat(), stateInfo = stat()
+        guard lstat(pluginsDir.path, &dirInfo) == 0,
+              (dirInfo.st_mode & S_IFMT) == S_IFDIR,
+              dirInfo.st_uid == getuid() else { return false }
+        let stateURL = pluginsDir.appendingPathComponent("plugins_state.json")
+        guard lstat(stateURL.path, &stateInfo) == 0,
+              (stateInfo.st_mode & S_IFMT) == S_IFREG, stateInfo.st_nlink == 1,
+              stateInfo.st_uid == getuid(),
+              case .loaded(let data) = CaptureBoundary.readSmallFile(at: stateURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        func dict(_ key: String) -> [String: Any]? {
+            guard let raw = obj[key] else { return [:] }
+            return raw as? [String: Any]
+        }
+        guard let enabled = dict("enabled"),
+              let desired = dict("daemon_desired"),
+              let overrides = dict("privacy_overrides") else { return false }
+        guard let flag = enabled[pluginID] as? NSNumber,
+              CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue else { return false }
+        if let want = desired[pluginID], !(want is NSNull) {
+            guard let flag = want as? NSNumber,
+                  CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue else { return false }
+        }
+        if let tier = overrides[pluginID], !(tier is NSNull) {
+            guard let value = tier as? String, ["shareable", "local_only"].contains(value) else { return false }
+        }
+        return true
+    }
+
+    static func catchupApproved(in root: URL) -> Bool {
+        guard !CaptureBoundary.paused(in: root),
+              personalMode(root),
+              pluginApproved(root) else { return false }
+        let canonical = ChatAmbientPolicy.canonicalConfigURL(in: root)
+        var dirInfo = stat(), fileInfo = stat()
+        guard lstat(canonical.deletingLastPathComponent().path, &dirInfo) == 0,
+              (dirInfo.st_mode & S_IFMT) == S_IFDIR,
+              dirInfo.st_uid == getuid(),
+              lstat(canonical.path, &fileInfo) == 0,
+              (fileInfo.st_mode & S_IFMT) == S_IFREG, fileInfo.st_nlink == 1,
+              fileInfo.st_uid == getuid() else { return false }
+        return ChatAmbientPolicy.load(from: root, migrateLegacy: false).allowCatchup
     }
 
     static func command(_ job: Job, root: URL) -> (URL, [String])? {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let hub = home.appendingPathComponent(".local/share/context-hub-v2")
-        let plugin = hub.appendingPathComponent("plugins/rawmemory-connector-wechat")
-        let helper = plugin.appendingPathComponent("bin/wechat-connector-helper")
-        let python = hub.appendingPathComponent("runtime/bin/python")
-        let script = plugin.appendingPathComponent("maintenance/" + job.script)
-        guard root.standardizedFileURL.path == hub.path, root.resolvingSymlinksInPath().path == hub.path,
-              Bundle.main.executableURL?.standardizedFileURL.path == helper.path else { return nil }
+        command(job, root: root, layout: .installed)
+    }
+
+    static func command(_ job: Job, root: URL, layout: Layout) -> (URL, [String])? {
+        let hub = layout.hub.standardizedFileURL
+        let helper = layout.helper.standardizedFileURL
+        let python = layout.python.standardizedFileURL
+        let script = layout.scriptsDir.appendingPathComponent(job.script).standardizedFileURL
+        var hubInfo = stat()
+        guard root.standardizedFileURL.path == hub.path,
+              root.resolvingSymlinksInPath().path == hub.path,
+              lstat(hub.path, &hubInfo) == 0,
+              (hubInfo.st_mode & S_IFMT) == S_IFDIR,
+              hubInfo.st_uid == getuid(),
+              layout.executable?.standardizedFileURL.path == helper.path else { return nil }
         for file in [helper, script, python.deletingLastPathComponent(), python.resolvingSymlinksInPath()] {
             var info = stat()
             guard file.resolvingSymlinksInPath().path == file.path, lstat(file.path, &info) == 0,
@@ -73,8 +166,12 @@ enum LocalSupplement {
     /// Run off the UI and capture threads. Sidebar data travels over an anonymous
     /// pipe. No command line, environment, temporary file or log contains it.
     static func perform(_ job: Job, root: URL, input: Data? = nil, permitted: () -> Bool) -> SupplementResult {
+        perform(job, root: root, input: input, layout: .installed, permitted: permitted)
+    }
+
+    static func perform(_ job: Job, root: URL, input: Data? = nil, layout: Layout, permitted: () -> Bool) -> SupplementResult {
         guard (job == .sidebar) == (input != nil), (input?.count ?? 0) <= 16_384,
-              let (python, argv) = command(job, root: root), permitted() else { return .unavailable }
+              let (python, argv) = command(job, root: root, layout: layout), permitted() else { return .unavailable }
         let child = Process()
         child.executableURL = python
         child.arguments = argv
@@ -107,7 +204,8 @@ enum LocalSupplement {
                 }
             }
             let data = try output.fileHandleForReading.read(upToCount: 8193) ?? Data()
-            guard let result = SupplementResult.decode(data), !result.ok || child.terminationStatus == 0 else {
+            guard let result = SupplementResult.decode(data),
+                  (result.failed && result.status != "degraded") || child.terminationStatus == 0 else {
                 return .unavailable
             }
             return result
@@ -140,10 +238,10 @@ struct CatchupSchedule {
         return true
     }
 
-    mutating func finished(at now: TimeInterval, succeeded: Bool, created: Int) {
+    mutating func finished(at now: TimeInterval, succeeded: Bool, created: Int, retry: Bool = false) {
         running = false
-        earliest = now + (succeeded ? 30 : 120)
-        next = now + (succeeded && created >= 32 ? 50 : 300)
+        earliest = now + (succeeded || retry ? 30 : 120)
+        next = now + ((succeeded && created >= 32) || retry ? 50 : 300)
     }
 }
 
@@ -153,6 +251,16 @@ final class CatchupDriver: @unchecked Sendable {
     private let lock = NSLock()
     private var schedule = CatchupSchedule()
     private var generation: UInt64 = 0
+    private let layout: LocalSupplement.Layout
+    private let sessionAvailable: () -> Bool
+
+    init(
+        layout: LocalSupplement.Layout = .installed,
+        sessionAvailable: @escaping () -> Bool = CaptureBoundary.sessionAvailable
+    ) {
+        self.layout = layout
+        self.sessionAvailable = sessionAvailable
+    }
 
     func suspend() {
         lock.withLock { generation &+= 1; schedule.suspend() }
@@ -160,8 +268,7 @@ final class CatchupDriver: @unchecked Sendable {
 
     func refresh(root: URL, health: DaemonHealthTracker) {
         let snapshot = health.snapshot()
-        let policy = ChatAmbientPolicy.load(from: root, migrateLegacy: false)
-        guard !snapshot.paused, policy.allowCatchup, LocalSupplement.personalMode(root),
+        guard !snapshot.paused, sessionAvailable(), LocalSupplement.catchupApproved(in: root),
               let controls = ChatControlStamp(in: root) else { suspend(); return }
         let ticket: UInt64? = lock.withLock {
             schedule.claim(at: ProcessInfo.processInfo.systemUptime, enabled: true,
@@ -169,14 +276,15 @@ final class CatchupDriver: @unchecked Sendable {
         }
         guard let ticket else { return }
         DispatchQueue.global(qos: .utility).async { [self] in
-            let result = LocalSupplement.perform(.catchup, root: root) {
-                lock.withLock { generation == ticket } && CaptureBoundary.sessionAvailable() &&
-                    !CaptureBoundary.paused(in: root) && LocalSupplement.personalMode(root) &&
+            let result = LocalSupplement.perform(.catchup, root: root, layout: layout) {
+                lock.withLock { generation == ticket } && sessionAvailable() &&
+                    LocalSupplement.catchupApproved(in: root) &&
                     ChatControlStamp(in: root) == controls
             }
             health.recordSupplement(.catchup, result)
             lock.withLock {
-                schedule.finished(at: ProcessInfo.processInfo.systemUptime, succeeded: result.ok, created: result.created)
+                schedule.finished(at: ProcessInfo.processInfo.systemUptime, succeeded: result.ok,
+                                  created: result.created, retry: result.retryable)
             }
         }
     }

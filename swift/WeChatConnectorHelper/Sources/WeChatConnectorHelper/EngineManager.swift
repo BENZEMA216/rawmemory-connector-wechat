@@ -11,8 +11,12 @@ struct ChatAmbientPolicy: Equatable {
     var sidebarPreviewsEnabled: Bool = false
     var notificationCatchupEnabled: Bool = false
 
-    var allowSidebar: Bool { sidebarPreviewsEnabled && ambientOcrEnabled && ocrCaptureAllLocalOnly }
-    var allowCatchup: Bool { notificationCatchupEnabled && ambientNotifEnabled && notifCaptureAllLocalOnly }
+    var allowSidebar: Bool {
+        sidebarPreviewsEnabled && ambientOcrEnabled && ocrCaptureAllLocalOnly && defaultAllowedTier != "redacted"
+    }
+    var allowCatchup: Bool {
+        notificationCatchupEnabled && ambientNotifEnabled && notifCaptureAllLocalOnly && defaultAllowedTier != "redacted"
+    }
     var captureMomentsEnabled: Bool = true
     var captureArticlesEnabled: Bool = true
     var articlesDefaultShareable: Bool = false
@@ -439,6 +443,10 @@ struct ChatAmbientPolicy: Equatable {
                 guard let bytes = readRegularFileSafely(at: current),
                       let live = parseValidatedPolicy(from: bytes) else { return failClosed() }
                 policy.workbenchExclusions = live.workbenchExclusions
+                if live.defaultAllowedTier == "redacted" {
+                    policy.sidebarPreviewsEnabled = false
+                    policy.notificationCatchupEnabled = false
+                }
             }
             return policy
         case .missing:
@@ -452,10 +460,26 @@ struct ChatAmbientPolicy: Equatable {
             return failClosed()
         case .regularFile(let legacyURL):
             guard let data = readRegularFileSafely(at: legacyURL),
-                  let policy = parseValidatedPolicy(from: data)
+                  var policy = parseValidatedPolicy(from: data)
             else { return failClosed() }
+            // Local supplements require explicit canonical plugin configuration, never legacy-only opt-in.
+            policy.sidebarPreviewsEnabled = false
+            policy.notificationCatchupEnabled = false
             if migrateLegacy {
-                switch atomicMigrateIfAbsent(data: data, in: dataDir) {
+                // Preserve old settings verbatim unless the shared file tries
+                // to opt in to a plugin-only source. Subsequent reads must use
+                // the exact same scope as this first load.
+                let localFields = ["sidebar_previews_enabled", "notification_catchup_enabled", "local_archive_dirs"]
+                guard var legacy = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                else { return failClosed() }
+                var migration = data
+                if localFields.contains(where: { legacy[$0] != nil }) {
+                    localFields.forEach { legacy.removeValue(forKey: $0) }
+                    guard let cleaned = try? JSONSerialization.data(withJSONObject: legacy)
+                    else { return failClosed() }
+                    migration = cleaned
+                }
+                switch atomicMigrateIfAbsent(data: migration, in: dataDir) {
                 case .migrated, .skipped:
                     return policy
                 case .alreadyExists:

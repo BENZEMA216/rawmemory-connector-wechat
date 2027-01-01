@@ -30,6 +30,9 @@ import notification_source as source
 
 
 def _device():
+    explicit = os.environ.get("CONTEXT_HUB_DEVICE_ID", "")
+    if explicit.strip():
+        return explicit
     # Use the same label as the native helper, including when DNS changes.
     if sys.platform == "darwin":
         proc = subprocess.run(

@@ -42,6 +42,8 @@ class LocalArchiveTestBase(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="rm-wx-local-archive-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
+        self.fake_home = self.root / "fake_home"
+        self.fake_home.mkdir(mode=0o700)
         self.hub = self.root / "hub"
         self.hub.mkdir(mode=0o700)
         self.archive_dir = self.root / "selected_wechat_exports"
@@ -139,6 +141,8 @@ class LocalArchiveTestBase(unittest.TestCase):
     def run_cli(self, *args: str, env_override: dict[str, str] | None = None) -> tuple[int, dict, str, str]:
         cmd = [sys.executable, "-IB", str(SCRIPT_PATH), *args]
         env = {
+            "HOME": str(self.fake_home),
+            "CONTEXT_HUB_DEVICE_ID": "test-mac",
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "LANG": "C.UTF-8",
             "PYTHONNOUSERSITE": "1",
@@ -1749,6 +1753,590 @@ class LocalArchiveBehaviorTests(LocalArchiveTestBase):
         with patch.dict(os.environ, {"HOME": str(fake_home)}):
             ok_sub = archive.preview(self.hub)
         self.assertEqual((ok_sub["status"], ok_sub["dirs_configured"], ok_sub["files_scanned"]), ("ok", 1, 0))
+
+    def test_default_allowed_tier_redacted_fails_closed_in_canonical_and_legacy(self):
+        self.write_jsonl(
+            "red.jsonl",
+            [
+                {
+                    "platform": "wechat",
+                    "serverId": "red_1",
+                    "createTime": _epoch_sec(self.ts_120d),
+                    "senderName": "成员甲",
+                    "content": "默认脱敏策略下的正文",
+                    "sessionId": "5001@chatroom",
+                    "sessionName": "脱敏群",
+                }
+            ],
+        )
+        # Canonical default_allowed_tier == "redacted" fails closed before scanning.
+        self.configure_canonical(default_allowed_tier="redacted", allow_sessions=["5001@chatroom"])
+        with self.assertRaises(archive.LocalArchiveError) as ctx_c:
+            archive.preview(self.hub)
+        self.assertEqual(ctx_c.exception.reason, "redacted_scope")
+        with self.assertRaises(archive.LocalArchiveError):
+            archive.apply(self.hub)
+        self.assertEqual(self.store.list_raw(agent=False, sources=["wechat"]), [])
+
+        # Legacy default_allowed_tier == "redacted" also fails closed even when canonical is shareable.
+        self.configure_canonical(default_allowed_tier="shareable")
+        self.configure_legacy({"default_allowed_tier": "redacted"})
+        with self.assertRaises(archive.LocalArchiveError) as ctx_l:
+            archive.preview(self.hub)
+        self.assertEqual(ctx_l.exception.reason, "redacted_scope")
+
+        # default_allowed_tier == "local_only" remains allowed because imports are always strictly local_only.
+        self.legacy_path.unlink()
+        self.configure_canonical(default_allowed_tier="local_only")
+        self.assertEqual(archive.preview(self.hub)["eligible"], 1)
+
+    def test_ambient_alias_does_not_hijack_distinct_wxid_sharing_title(self):
+        amb_sid = source.sid("张伟")
+        self.configure_canonical(
+            session_aliases={amb_sid: "wxid_zhangwei_1"},
+            session_display_names={"wxid_zhangwei_1": "张伟 (同事)"},
+            exclude_sessions=["wxid_zhangwei_1"],
+        )
+        self.store.ingest_event(
+            {
+                "source": "wechat",
+                "kind": "message",
+                "t_start": self.ts_120d - 3_600_000,
+                "t_end": self.ts_120d - 3_600_000,
+                "actor": "张伟",
+                "device_id": "test-mac",
+                "content": {"title": "张伟 · 张伟", "text": "工作消息"},
+                "context": {"session_id": "wxid_zhangwei_1", "session_name": "张伟", "is_group": False},
+                "provenance": {"connector": archive.CONNECTOR, "source_id": "wechat:wxid_zhangwei_1:w1"},
+                "privacy": {"tier": "local_only", "locked": True, "device_bound": True},
+            }
+        )
+        self.store.ingest_event(
+            {
+                "source": "wechat",
+                "kind": "visible_message",
+                "t_start": self.ts_120d,
+                "t_end": self.ts_120d,
+                "actor": "张伟",
+                "device_id": "test-mac",
+                "content": {"title": "张伟 · 张伟", "text": "收到"},
+                "context": {"session_id": amb_sid, "session_name": "张伟", "is_group": False},
+                "provenance": {"connector": "wechat-ocr", "source_id": "wechat:ocr:zw1"},
+                "privacy": {"tier": "local_only", "locked": True, "device_bound": True},
+            }
+        )
+        self.write_std_wechat_json(
+            "zw2.json",
+            [
+                {
+                    "type": 1,
+                    "serverId": "zw2_m1",
+                    "sender": "u_zw2",
+                    "timestamp": _epoch_sec(self.ts_120d),
+                    "content": "收到",
+                },
+                {
+                    "type": 1,
+                    "serverId": "zw2_m2",
+                    "sender": "u_zw2",
+                    "timestamp": _epoch_sec(self.ts_120d + 60_000),
+                    "content": "家里晚饭吃什么",
+                },
+            ],
+            session_id="wxid_zhangwei_2",
+            session_name="张伟",
+            chat_type="private",
+            members=[
+                {"platformId": "u_self", "accountName": "OwnerAlias", "isSelf": True},
+                {"platformId": "u_zw2", "accountName": "张伟", "isSelf": False},
+            ],
+        )
+        # Also test wxid_zhangwei_1 itself IS excluded, while wxid_zhangwei_2 is NOT hijacked!
+        self.write_std_wechat_json(
+            "zw1.json",
+            [
+                {
+                    "type": 1,
+                    "serverId": "zw1_m1",
+                    "sender": "u_zw1",
+                    "timestamp": _epoch_sec(self.ts_120d + 120_000),
+                    "content": "同事独有消息",
+                },
+            ],
+            session_id="wxid_zhangwei_1",
+            session_name="张伟",
+            chat_type="private",
+            members=[
+                {"platformId": "u_zw1", "accountName": "张伟", "isSelf": False},
+            ],
+        )
+        prev = archive.preview(self.hub)
+        self.assertEqual((prev["eligible"], prev["cross_channel_existing"], prev["excluded"]), (2, 0, 1))
+        applied = archive.apply(self.hub)
+        self.assertEqual(applied["created"], 2)
+        zw2_rows = [
+            r
+            for r in self.store.list_raw(agent=False, sources=["wechat"])
+            if r["provenance"]["source_id"].startswith("wechat:wxid_zhangwei_2:")
+        ]
+        self.assertEqual(len(zw2_rows), 2)
+        self.assertEqual({r["context"]["session_name"] for r in zw2_rows}, {"张伟"})
+
+        # When wxid_zhangwei_1 is NOT excluded, its own message STILL deduplicates via explicit amb_sid alias.
+        self.configure_canonical(exclude_sessions=[])
+        self.write_std_wechat_json(
+            "zw1_dup.json",
+            [
+                {
+                    "type": 1,
+                    "serverId": "zw1_m_dup",
+                    "sender": "u_zw1",
+                    "timestamp": _epoch_sec(self.ts_120d),
+                    "content": "收到",
+                },
+            ],
+            session_id="wxid_zhangwei_1",
+            session_name="张伟",
+            chat_type="private",
+            members=[{"platformId": "u_zw1", "accountName": "张伟", "isSelf": False}],
+        )
+        prev2 = archive.preview(self.hub)
+        self.assertEqual((prev2["cross_channel_existing"], prev2["eligible"]), (1, 1))
+
+    def test_flat_export_chatroom_and_conflicting_senders_do_not_over_attribute(self):
+        # Notification without (N) in title has is_group=False, actor='Alice'.
+        self.store.ingest_event(
+            {
+                "source": "wechat",
+                "kind": "notification_message",
+                "t_start": self.ts_120d,
+                "t_end": self.ts_120d,
+                "actor": "Alice",
+                "device_id": "test-mac",
+                "content": {"title": "研发群 · Alice", "text": "好的"},
+                "context": {"session_id": source.sid("研发群"), "session_name": "研发群", "is_group": False},
+                "provenance": {"connector": "wechat-notification", "source_id": "wechat:notif:flat1"},
+                "privacy": {"tier": "local_only", "locked": True, "device_bound": True},
+            }
+        )
+        self.store.ingest_event(
+            {
+                "source": "wechat",
+                "kind": "notification_message",
+                "t_start": self.ts_120d + 10_000,
+                "t_end": self.ts_120d + 10_000,
+                "actor": "Carol",
+                "device_id": "test-mac",
+                "content": {"title": "无后缀讨论 · Carol", "text": "同意"},
+                "context": {"session_id": source.sid("无后缀讨论"), "session_name": "无后缀讨论", "is_group": False},
+                "provenance": {"connector": "wechat-notification", "source_id": "wechat:notif:flat2"},
+                "privacy": {"tier": "local_only", "locked": True, "device_bound": True},
+            }
+        )
+        self.write_jsonl(
+            "group_flat.jsonl",
+            [
+                # @chatroom with different sender Bob -> must NOT be dropped against Alice, and must set is_group=True!
+                {
+                    "platform": "wechat",
+                    "serverId": "bob_msg_1",
+                    "createTime": _epoch_sec(self.ts_120d + 2_000),
+                    "senderName": "Bob",
+                    "content": "好的",
+                    "sessionId": "2001@chatroom",
+                    "sessionName": "研发群",
+                },
+                # @chatroom with SAME sender Alice -> proven cross-channel match!
+                {
+                    "platform": "wechat",
+                    "serverId": "alice_msg_1",
+                    "createTime": _epoch_sec(self.ts_120d + 1_000),
+                    "senderName": "Alice",
+                    "content": "好的",
+                    "sessionId": "2001@chatroom",
+                    "sessionName": "研发群",
+                },
+                # Non-@chatroom session with concrete distinct sender Dave vs Carol -> must NOT be dropped!
+                {
+                    "platform": "wechat",
+                    "serverId": "dave_msg_1",
+                    "createTime": _epoch_sec(self.ts_120d + 12_000),
+                    "senderName": "Dave",
+                    "content": "同意",
+                    "sessionId": "room_no_suffix",
+                    "sessionName": "无后缀讨论",
+                },
+            ],
+        )
+        prev = archive.preview(self.hub)
+        self.assertEqual((prev["eligible"], prev["cross_channel_existing"]), (2, 1))
+        applied = archive.apply(self.hub)
+        self.assertEqual(applied["created"], 2)
+        bob_row = next(
+            r
+            for r in self.store.list_raw(agent=False, sources=["wechat"])
+            if r["provenance"]["source_id"] == "wechat:2001@chatroom:bob_msg_1"
+        )
+        self.assertTrue(bob_row["context"]["is_group"])
+
+    def test_in_batch_same_serverid_recall_credential_media_and_dropped_recall_conflict(self):
+        # Overlapping old + new exports where newer export replaces same serverId with:
+        # 1) plain recall notice with re-edit suffix
+        # 2) exact plain recall silently dropped by Hub chat.py
+        # 3) OTP credential
+        # 4) image media type
+        # 5) CSV non-text type
+        self.write_jsonl(
+            "01_old.jsonl",
+            [
+                {
+                    "platform": "wechat",
+                    "serverId": "srv_rec",
+                    "createTime": _epoch_sec(self.ts_120d),
+                    "senderName": "成员甲",
+                    "content": "应被撤回的正文一",
+                    "sessionId": "3001@chatroom",
+                    "sessionName": "群三",
+                },
+                {
+                    "platform": "wechat",
+                    "serverId": "srv_rec_exact",
+                    "createTime": _epoch_sec(self.ts_120d + 500),
+                    "senderName": "成员甲",
+                    "content": "应被撤回的正文二",
+                    "sessionId": "3001@chatroom",
+                    "sessionName": "群三",
+                },
+                {
+                    "platform": "wechat",
+                    "serverId": "srv_cred",
+                    "createTime": _epoch_sec(self.ts_120d + 1_000),
+                    "senderName": "成员甲",
+                    "content": "伪装普通文本",
+                    "sessionId": "3001@chatroom",
+                    "sessionName": "群三",
+                },
+                {
+                    "platform": "wechat",
+                    "serverId": "srv_img",
+                    "createTime": _epoch_sec(self.ts_120d + 2_000),
+                    "senderName": "成员甲",
+                    "content": "与媒体冲突文本",
+                    "sessionId": "3001@chatroom",
+                    "sessionName": "群三",
+                },
+                {
+                    "platform": "wechat",
+                    "serverId": "srv_clean",
+                    "createTime": _epoch_sec(self.ts_120d + 3_000),
+                    "senderName": "成员甲",
+                    "content": "完全无冲突的普通文本",
+                    "sessionId": "3001@chatroom",
+                    "sessionName": "群三",
+                },
+            ],
+        )
+        self.write_jsonl(
+            "02_new.jsonl",
+            [
+                {
+                    "platform": "wechat",
+                    "serverId": "srv_rec",
+                    "createTime": _epoch_sec(self.ts_120d),
+                    "senderName": "成员甲",
+                    "content": "成员甲撤回了一条消息，重新编辑",
+                    "sessionId": "3001@chatroom",
+                    "sessionName": "群三",
+                },
+                {
+                    "platform": "wechat",
+                    "serverId": "srv_rec_exact",
+                    "createTime": _epoch_sec(self.ts_120d + 500),
+                    "senderName": "成员甲",
+                    "content": "成员甲撤回了一条消息",
+                    "sessionId": "3001@chatroom",
+                    "sessionName": "群三",
+                },
+                {
+                    "platform": "wechat",
+                    "serverId": "srv_cred",
+                    "createTime": _epoch_sec(self.ts_120d + 1_000),
+                    "senderName": "成员甲",
+                    "content": "登录验证码 654321",
+                    "sessionId": "3001@chatroom",
+                    "sessionName": "群三",
+                },
+                {
+                    "platform": "wechat",
+                    "serverId": "srv_img",
+                    "createTime": _epoch_sec(self.ts_120d + 2_000),
+                    "senderName": "成员甲",
+                    "type": "image",
+                    "content": "图",
+                    "sessionId": "3001@chatroom",
+                    "sessionName": "群三",
+                },
+            ],
+        )
+        prev = archive.preview(self.hub)
+        self.assertEqual(prev["eligible"], 1)
+        self.assertEqual(prev["conflict"], 4)
+        self.assertEqual(archive.apply(self.hub)["created"], 1)
+        stored = self.store.list_raw(agent=False, sources=["wechat"])
+        self.assertEqual([r["content"]["text"] for r in stored], ["完全无冲突的普通文本"])
+
+    def test_unsupported_media_placeholders_and_cjk_credential_edge_cases_blocked(self):
+        (self.archive_dir / "media.csv").write_text(
+            "platform,session_id,session_name,timestamp,sender,type,content,serverId\n"
+            f"wechat,4001@chatroom,媒体群,{_epoch_sec(self.ts_120d)},成员甲,voice,[语音] 12秒,csv_v1\n"
+            f"wechat,4001@chatroom,媒体群,{_epoch_sec(self.ts_120d + 1000)},成员甲,file,机密合同.pdf,csv_f1\n"
+            f"wechat,4001@chatroom,媒体群,{_epoch_sec(self.ts_120d + 2000)},成员甲,image,photo.png,csv_i1\n"
+            f"wechat,4001@chatroom,媒体群,{_epoch_sec(self.ts_120d + 3000)},成员甲,transfer,转账200,csv_t1\n",
+            encoding="utf-8",
+        )
+        self.write_jsonl(
+            "delta_non_text.jsonl",
+            [
+                {
+                    "schema": "wechat-archive-delta/v1",
+                    "op": "upsert",
+                    "uid": f"d_{ltype}",
+                    "payload": {
+                        "session_username": "4001@chatroom",
+                        "sender_username": "u1",
+                        "create_time": _epoch_sec(self.ts_120d + 10_000 + idx * 1000),
+                        "local_type": ltype,
+                        "message_content": f"非文本载荷 {ltype}",
+                    },
+                }
+                for idx, ltype in enumerate((34, 42, 48, 49, 50, 419430449, 436207665))
+            ],
+        )
+        non_text_and_placeholders = [
+            "[红包]",
+            "[微信红包] 恭喜发财",
+            "[转账] 已收款",
+            "[名片] 张三",
+            "[小程序] 美团",
+            "[聊天记录]",
+            "[语音通话] 通话时长 01:05",
+            "[视频通话] 已取消",
+            "[Draft] pending note",
+            "【草稿】待发消息",
+            "[Location] 人民广场",
+            "[Red Packet] 88",
+            "[图片] photo.jpg",
+        ]
+        creds = [
+            "你的OTP是849201，请勿泄露",
+            "登录passcode是739104",
+            "我的password:MySecret999",
+            "token=live_abcdef1234567890abcdef",
+            "pwd=MySecret999Pass",
+            "口令：Abc123456",
+            "PIN: 987654",
+            "2FA: 482910",
+            "access_token=AbCdEfGhIjKlMnOpQrStUvWx",
+            "passwd: MyP@sswordAbc",
+            "请用码 123456789 登录",
+        ]
+        ordinary = [
+            "下周评审密码策略文档，把PIN图标置顶一下",
+            "普通中文和英文混合消息一切正常",
+        ]
+        rows = []
+        base_ts = self.ts_120d + 100_000
+        for idx, text in enumerate(non_text_and_placeholders + creds + ordinary):
+            rows.append(
+                {
+                    "platform": "wechat",
+                    "serverId": f"m_{idx}",
+                    "createTime": _epoch_sec(base_ts + idx * 1000),
+                    "senderName": "成员甲",
+                    "content": text,
+                    "sessionId": "4001@chatroom",
+                    "sessionName": "媒体群",
+                }
+            )
+        self.write_jsonl("edge_cases.jsonl", rows)
+
+        prev = archive.preview(self.hub)
+        self.assertEqual(prev["eligible"], len(ordinary))
+        self.assertGreaterEqual(prev["protected"], len(creds))
+        self.assertEqual(archive.apply(self.hub)["created"], len(ordinary))
+        saved = {r["content"]["text"] for r in self.store.list_raw(agent=False, sources=["wechat"])}
+        self.assertEqual(saved, set(ordinary))
+
+    def test_zero_event_failed_apply_cleans_orphan_receipt_and_failed_write_does_not_survive_cold_rebuild(self):
+        # Batch 1 succeeds and creates a valid receipt.
+        self.write_jsonl(
+            "b1.jsonl",
+            [
+                {
+                    "platform": "wechat",
+                    "serverId": "b1_1",
+                    "createTime": _epoch_sec(self.ts_120d),
+                    "senderName": "成员甲",
+                    "content": "第一批已确认消息",
+                    "sessionId": "6001@chatroom",
+                    "sessionName": "批测试群",
+                }
+            ],
+        )
+        r1 = archive.apply(self.hub)
+        self.assertEqual(r1["created"], 1)
+
+        # Batch 2 fails BEFORE first write -> orphan receipt MUST be removed so latest undo still targets r1!
+        self.write_jsonl(
+            "b2.jsonl",
+            [
+                {
+                    "platform": "wechat",
+                    "serverId": "b2_1",
+                    "createTime": _epoch_sec(self.ts_120d + 10_000),
+                    "senderName": "成员甲",
+                    "content": "第二批预检失败未写入",
+                    "sessionId": "6001@chatroom",
+                    "sessionName": "批测试群",
+                },
+                {
+                    "platform": "wechat",
+                    "serverId": "b2_2",
+                    "createTime": _epoch_sec(self.ts_120d + 20_000),
+                    "senderName": "成员甲",
+                    "content": "第二批写库异常不应复活",
+                    "sessionId": "6001@chatroom",
+                    "sessionName": "批测试群",
+                },
+            ],
+        )
+        with patch.object(
+            archive, "_verify_same_state", side_effect=archive.LocalArchiveError("state_changed", "mutated")
+        ), self.assertRaises(archive.LocalArchiveError):
+            archive.apply(self.hub)
+
+        pu = archive.preview_undo(self.hub)
+        self.assertEqual((pu["receipt_id"], pu["reversible"]), (r1["receipt_id"], 1))
+        self.assertEqual(len(list(self.receipt_dir().iterdir())), 1)
+
+        # Now simulate a mid-write failure AFTER HubStore appends to L0 but BEFORE SQLite commits!
+        # Row 1 (b2_1) commits normally; Row 2 (b2_2) runs ingest_event (appending to L0) and then raises
+        # inside batch_write so SQLite rolls back b2_2!
+        orig_ingest = HubStore.ingest_event
+        calls = {"n": 0}
+
+        def fail_after_l0_append_on_second(store, payload, *args, **kwargs):
+            calls["n"] += 1
+            res = orig_ingest(store, payload, *args, **kwargs)
+            if calls["n"] == 2:
+                raise OSError("Simulated SQLite commit failure after L0 append")
+            return res
+
+        with patch.object(HubStore, "ingest_event", fail_after_l0_append_on_second), self.assertRaises(
+            archive.LocalArchiveError
+        ):
+            archive.apply(self.hub)
+
+        # SQLite has ONLY b1_1 and confirmed b2_1 (NOT unconfirmed b2_2).
+        active_before = {r["content"]["text"] for r in self.store.list_raw(agent=False, sources=["wechat"])}
+        self.assertEqual(active_before, {"第一批已确认消息", "第二批预检失败未写入"})
+
+        # Cold rebuild (delete SQLite completely and replay from L0): unconfirmed b2_2 MUST NOT resurrect!
+        self.store.close()
+        (self.hub / "hub.sqlite3").unlink()
+        rebuilt = HubStore(self.hub)
+        self.addCleanup(rebuilt.close)
+        rebuilt.rebuild_from_l0()
+        active_after = {r["content"]["text"] for r in rebuilt.list_raw(agent=False, sources=["wechat"])}
+        self.assertEqual(active_after, {"第一批已确认消息", "第二批预检失败未写入"})
+        self.assertNotIn("第二批写库异常不应复活", active_after)
+
+        # Also prove 0-confirmed mid-write failure (row 1 fails after L0 append) leaves 0 unconfirmed rows on cold rebuild
+        # AND cleans up its unused receipt!
+        self.write_jsonl(
+            "b3.jsonl",
+            [
+                {
+                    "platform": "wechat",
+                    "serverId": "b3_1",
+                    "createTime": _epoch_sec(self.ts_120d + 30_000),
+                    "senderName": "成员甲",
+                    "content": "第三批首条失败不应复活",
+                    "sessionId": "6001@chatroom",
+                    "sessionName": "批测试群",
+                }
+            ],
+        )
+        receipts_before_b3 = sorted(p.name for p in self.receipt_dir().iterdir())
+
+        def fail_first_after_l0(store, payload, *args, **kwargs):
+            orig_ingest(store, payload, *args, **kwargs)
+            raise OSError("Simulated failure on first row after L0 append")
+
+        with patch.object(HubStore, "ingest_event", fail_first_after_l0), self.assertRaises(
+            archive.LocalArchiveError
+        ):
+            archive.apply(self.hub)
+        self.assertEqual(sorted(p.name for p in self.receipt_dir().iterdir()), receipts_before_b3)
+        rebuilt.close()
+        (self.hub / "hub.sqlite3").unlink()
+        rebuilt2 = HubStore(self.hub)
+        self.addCleanup(rebuilt2.close)
+        rebuilt2.rebuild_from_l0()
+        active_after2 = {r["content"]["text"] for r in rebuilt2.list_raw(agent=False, sources=["wechat"])}
+        self.assertNotIn("第三批首条失败不应复活", active_after2)
+
+    def test_mixed_jsonl_unverified_row_rejected_and_zip_duplicate_basename_isolated(self):
+        self.write_jsonl(
+            "mixed.jsonl",
+            [
+                {
+                    "_type": "header",
+                    "meta": {
+                        "platform": "wechat",
+                        "type": "group",
+                        "groupId": "9100@chatroom",
+                        "name": "混合群",
+                    },
+                },
+                {
+                    "_type": "message",
+                    "type": 1,
+                    "serverId": "wx_ok",
+                    "sender": "成员甲",
+                    "timestamp": _epoch_sec(self.ts_120d),
+                    "content": "正常标准消息",
+                },
+                {
+                    "serverId": "no_plat",
+                    "createTime": _epoch_sec(self.ts_120d + 1_000),
+                    "senderName": "Bob",
+                    "content": "无平台声明行",
+                    "sessionId": "other_room",
+                    "sessionName": "未知",
+                },
+            ],
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(
+                "telegram/chat.csv",
+                f"platform,session_id,session_name,timestamp,sender,content,serverId\n"
+                f"telegram,tg1,TG,{_epoch_sec(self.ts_120d)},Alice,TG msg,tg_1\n",
+            )
+            zf.writestr(
+                "wechat/chat.csv",
+                f"platform,session_id,session_name,timestamp,sender,content,serverId\n"
+                f"wechat,wx1,WX,{_epoch_sec(self.ts_120d + 2_000)},Alice,WX msg,wx_1\n",
+            )
+        (self.archive_dir / "bundle.zip").write_bytes(buf.getvalue())
+
+        prev = archive.preview(self.hub)
+        self.assertEqual((prev["eligible"], prev["non_wechat"]), (2, 2))
+        applied = archive.apply(self.hub)
+        self.assertEqual(applied["created"], 2)
+        sids = {r["provenance"]["source_id"] for r in self.store.list_raw(agent=False, sources=["wechat"])}
+        self.assertEqual(sids, {"wechat:9100@chatroom:wx_ok", "wechat:wx1:wx_1"})
 
 
 if __name__ == "__main__":

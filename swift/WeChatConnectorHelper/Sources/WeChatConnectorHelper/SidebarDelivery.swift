@@ -53,12 +53,8 @@ final class SidebarDelivery: @unchecked Sendable {
         return bytes
     }
 
-    private static func fingerprint(_ image: CGImage, pane: Double) -> SHA256.Digest? {
-        guard pane.isFinite, (0.05...0.80).contains(pane), image.width <= 16384,
-              (400...8192).contains(image.height) else { return nil }
-        let width = Int((Double(image.width) * pane).rounded())
-        guard (380...2048).contains(width),
-              let tile = image.cropping(to: CGRect(x: 0, y: 0, width: width, height: image.height)),
+    static func fingerprint(_ image: CGImage, pane: Double) -> SHA256.Digest? {
+        guard let tile = NativeWeChatOCRSensor.sidebarCrop(image, paneLeft: pane),
               let raw = NativeWeChatOCRSensor.RGBABuffer(cgImage: tile) else { return nil }
         var hash = SHA256()
         raw.bytes.withUnsafeBytes { hash.update(bufferPointer: $0) }

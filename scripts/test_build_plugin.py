@@ -16,6 +16,10 @@ from unittest.mock import patch
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_SCRIPT = REPO_ROOT / "scripts" / "build_plugin.sh"
 DEFAULT_BUNDLE_ID = "app.rawmemory.wechat-connector-helper"
+MAINTENANCE = {
+    "notification_source.py", "notification_plan.py", "restore_notifications.py",
+    "notification_catchup.py", "sidebar_previews.py", "local_archive.py",
+}
 
 
 def _write_python_stub(path: Path, content: str) -> None:
@@ -34,6 +38,11 @@ def _create_temp_repo_copy(root: Path) -> Path:
     shutil.copyfile(BUILD_SCRIPT, repo / "scripts" / "build_plugin.sh")
     (repo / "scripts" / "build_plugin.sh").chmod(0o755)
     shutil.copyfile(REPO_ROOT / "scripts" / "sync_inbox.py", repo / "scripts" / "sync_inbox.py")
+    (repo / "maintenance").mkdir()
+    for filename in MAINTENANCE:
+        shutil.copyfile(REPO_ROOT / "maintenance" / filename, repo / "maintenance" / filename)
+    (repo / "maintenance" / "test_synthetic.py").write_text("# fixture")
+    (repo / "maintenance" / "debug.json").write_text("{}")
     shutil.copyfile(REPO_ROOT / "manifest.json", repo / "manifest.json")
     shutil.copyfile(REPO_ROOT / "README.md", repo / "README.md")
     return repo
@@ -212,6 +221,14 @@ class BuildPluginTests(unittest.TestCase):
                 manifest = json.loads((repo / "manifest.json").read_text(encoding="utf-8"))
                 pkg = repo / "dist" / f"{manifest['id']}-v{manifest['version']}.rmplugin"
                 self.assertTrue(pkg.is_file())
+                with zipfile.ZipFile(pkg) as package:
+                    expected = {
+                        "manifest.json", "README.md", "bin/wechat-connector-helper", "scripts/sync_inbox.py",
+                        *(f"maintenance/{f}" for f in MAINTENANCE),
+                    }
+                    self.assertCountEqual(package.namelist(), expected)
+                    for f in MAINTENANCE:
+                        self.assertEqual(package.read(f"maintenance/{f}"), (repo / "maintenance" / f).read_bytes())
 
     def test_developer_id_signing_enables_hardened_runtime_timestamp_and_stable_identifier(self) -> None:
         dev_id = "Developer ID Application: Example Team (DTL32DFZPZ)"

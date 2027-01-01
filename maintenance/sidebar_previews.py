@@ -48,30 +48,72 @@ def _settings(root):
     return source.policy(root, require_sidebar=True)
 
 
+_WEEK = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_WEEKDAYS = {key: i for i, day in enumerate(_WEEK)
+             for key in (day, day[:3], "周" + "一二三四五六日"[i], "星期" + "一二三四五六日"[i])}
+_WEEKDAYS.update({"星期天": 6, "周天": 6})
+_MONTHS = {key: i for i, name in enumerate(
+    ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"], 1
+) for key in (name, name[:3])}
+
+
+def _calendar_day(label, today):
+    if label in _WEEKDAYS:
+        delta = (today.weekday() - _WEEKDAYS[label]) % 7
+        if delta == 0:
+            raise ValueError("Ambiguous weekday")
+        return today - dt.timedelta(days=delta)
+    cjk = re.fullmatch(r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]", label)
+    numeric = re.fullmatch(r"(?:(\d{2}|\d{4})[/.-])?(\d{1,2})[/.-](\d{1,2})", label)
+    english = re.fullmatch(r"([a-z]+)\.?\s+(\d{1,2})(?:,?\s+(\d{2}|\d{4}))?", label)
+    if cjk or numeric:
+        year, month, day = (cjk or numeric).groups()
+    elif english and english[1] in _MONTHS:
+        month, day, year = _MONTHS[english[1]], english[2], english[3]
+    else:
+        return None
+    month, day = int(month), int(day)
+    if year:
+        y = int(year) + (2000 if len(year) == 2 else 0)
+    else:
+        y = today.year - int((month, day) > (today.month, today.day))
+    return dt.date(y, month, day)
+
+
 def interval(label: str, observed: int) -> tuple[int, int]:
-    """Smallest defensible half-open interval in the current local calendar."""
+    """One interval in the local calendar. Never substitute the observation date on error."""
     now = dt.datetime.fromtimestamp(observed / 1000)
-    label = unicodedata.normalize("NFKC", label.strip()).replace("：", ":")
-    label = re.sub(r"\s*([:/.-])\s*", r"\1", label).lower()
-    date, minute = now.date(), None
-    match = re.fullmatch(
-        r"(?:(昨天|前天|yesterday|today|今天|\d{4}[/.-]\d{1,2}[/.-]\d{1,2})\s*)?"
-        r"(?:(\d{1,2}):(\d{2})(?:\s*(am|pm))?)?", label
-    )
-    if not match or not label:
-        raise ValueError("Unknown date")
-    day, hour, mins, suffix = match.groups()
-    if day in ("昨天", "前天", "yesterday"):
-        date -= dt.timedelta(days=2 if day == "前天" else 1)
-    elif day and day not in ("今天", "today"):
-        date = dt.date(*map(int, re.split(r"[/.-]", day)))
-    if hour:
-        h = int(hour)
-        if suffix:
-            if not 1 <= h <= 12:
-                raise ValueError("Invalid time")
-            h = h % 12 + (12 if suffix == "pm" else 0)
-        minute = dt.time(h, int(mins))
+    label = unicodedata.normalize("NFKC", label.strip()).lower()
+    label = re.sub(r"\s*([:/-])\s*", r"\1", label)
+    label = re.sub(r"\s+", " ", label)
+    if label in {"刚刚", "just now"}:
+        return observed - 90_000, observed + 1
+    date, minute = _calendar_day(label, now.date()), None
+    if date is None:
+        match = re.fullmatch(
+            r"(?:(昨天|昨日|前天|yesterday|today|今天|\d{4}[/.-]\d{1,2}[/.-]\d{1,2})\s*)?"
+            r"(?:(?:(凌晨|上午|早上|中午|下午|晚上)\s*)?(\d{1,2}):(\d{2})(?:\s*(am|pm))?)?", label
+        )
+        if not match or not label:
+            raise ValueError("Unknown date")
+        day, prefix, hour, mins, suffix = match.groups()
+        date = now.date()
+        if day in ("昨天", "昨日", "前天", "yesterday"):
+            date -= dt.timedelta(days=2 if day == "前天" else 1)
+        elif day and day not in ("今天", "today"):
+            date = _calendar_day(day, date)
+        if hour:
+            h = int(hour)
+            if prefix and suffix:
+                raise ValueError("Ambiguous time")
+            if prefix == "中午" and not (h == 12 or 1 <= h <= 2):
+                raise ValueError("Ambiguous noon")
+            if prefix or suffix:
+                if not 1 <= h <= 12:
+                    raise ValueError("Invalid time")
+                pm = prefix in ("中午", "下午", "晚上") or suffix == "pm"
+                h = h % 12 + (12 if pm else 0)
+            minute = dt.time(h, int(mins))
     a = dt.datetime.combine(date, minute or dt.time())
     b = a + (dt.timedelta(minutes=1) if minute else dt.timedelta(days=1))
     if a > now or date.year < 2011:
@@ -157,6 +199,7 @@ def _proved_absent(db, history, item):
     if history.identities.get(key, {sid}) != {sid} or sid in history.recalled or folded in history.recalled_folded:
         return False
     ids = {sid, source.sid(row.title), source.legacy_sid(row.title), source.legacy_sid(item.name)}
+    ids.update(plan.historical_targets(ids | {key, folded, row.title}, history.legacy))
     ids.update(k for k in history.aliases if plan.canonical(k, history.aliases) == sid)
     ids.update(plan.canonical(k, history.aliases) for k in list(ids) + [folded])
     buckets = [history.items.get(i, ()) for i in ids | {key}] + [history.folded_items.get(folded, ())]
@@ -201,6 +244,25 @@ def _present(db, item):
                           (item.row.native,)).fetchone() is not None)
 
 
+class _PreviewStore(HubStore):
+    """Use the Hub batch's native deferred archive queue only for our own previews.
+
+    Calling the ordinary immediate append here would leave an uncommitted L0
+    row if a second row or the final consent recheck failed. The Hub owns
+    flushing the queue after validation and clearing it on rollback.
+    """
+
+    def _append_raw_event(self, event):
+        if (event["source"] != "wechat" or event["kind"] != KIND
+                or event["provenance"]["connector"] != CONNECTOR or self._batch.conn is None):
+            raise ValueError("Unexpected append in preview batch")
+        privacy = event["privacy"]
+        if (privacy.get("tier") != "local_only" or privacy.get("locked") is not True
+                or privacy.get("device_bound") is not True):
+            raise ValueError("Changed preview visibility")
+        self._batch.deferred_archives.append(dict(event))
+
+
 def accept(root, request):
     policy = _settings(root)
     database = restore._check_database(root)
@@ -209,7 +271,7 @@ def accept(root, request):
         raise ValueError("Invalid sidebar frame")
     result = {"status": "ok", "created": 0, "skipped": len(rows)}
     if not 0 <= now_ms() - observed <= 30_000:
-        return result
+        raise ValueError("Expired observation")
     labels = Counter(source.key(x["title"]) for x in rows
                      if isinstance(x, dict) and isinstance(x.get("title"), str))
     parsed = [item for data in rows if (item := _parse(data, observed, policy))]
@@ -222,18 +284,19 @@ def accept(root, request):
     device = restore._device()
     # Keep the full-text check out of the writer transaction. Fail and retry on
     # any intervening commit. The immutable archive also vetoes withdrawn text.
-    with closing(HubStore(root)) as store, closing(sqlite3.connect((root / "hub.sqlite3").as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+    with closing(_PreviewStore(root)) as store, closing(sqlite3.connect((root / "hub.sqlite3").as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA temp_store=MEMORY")
         version = db.execute("PRAGMA data_version").fetchone()[0]
         candidates = []
+        rooms = plan.room_index(db)
         # Limit the archive to days actually represented on screen.
         for group in sorted({x.row.time // plan.DAY for x in fresh}):
             bucket = [x for x in fresh if x.row.time // plan.DAY == group]
             probes = [source.Notice("", t, x.row.title, x.row.body)
                       for x in bucket for t in (x.row.time, x.end - 1)]
-            history = plan.History(root, db, probes, policy)
+            history = plan.History(root, db, probes, policy, rooms=rooms)
             candidates.extend(x for x in bucket if _proved_absent(db, history, x))
         if not candidates:
             return result
@@ -253,7 +316,9 @@ def accept(root, request):
                     raise ValueError("Unconfirmed receipt")
                 result["created"] += 1
                 result["skipped"] -= 1
-            if _settings(root) != policy or _receipt(root) != token:
+            if (len(store._batch.deferred_archives) != result["created"]
+                    or database != restore._check_database(root)
+                    or _settings(root) != policy or _receipt(root) != token):
                 raise ValueError("Scope changed")
     return result
 
@@ -266,7 +331,7 @@ def _owned(db):
     """, (CONNECTOR, KIND))
 
 
-def undo(root, *, preview_only=True):
+def undo(root, *, preview_only=True, selected_ids=None):
     """A separate owner action, limited to unmodified plugin receipts."""
     identity = restore._check_database(root)
     token = _receipt(root)
@@ -274,6 +339,8 @@ def undo(root, *, preview_only=True):
         overrides = store.raw_log.privacy_overrides()
         ids, preserved = [], 0
         for row in _owned(db):
+            if selected_ids is not None and row["id"] not in selected_ids:
+                continue
             item = json.loads(row["event_json"])
             proof = item["provenance"].get("extra", {}).get("sidebar_receipt")
             if not isinstance(proof, str) or not hmac.compare_digest(proof, restore._tag(token, item)):
@@ -318,7 +385,7 @@ def coverage(root):
             # The list carries an approximate message date. Observation-time
             # foreground OCR can arrive later. Never match on title alone.
             hits = 0
-            for record in db.execute("""
+            for idx, record in enumerate(db.execute("""
                 SELECT actor,body_text,kind,t_start FROM raw_events
                 WHERE source='wechat' AND kind IN ('message','notification_message','visible_message')
                  AND t_start>=? AND t_start<? AND deleted=0 AND valid_until IS NULL
@@ -326,9 +393,17 @@ def coverage(root):
                  AND json_extract(event_json,'$.context.session_id')=?
                  AND json_extract(event_json,'$.context.recalled') IS NOT 1
                  AND json_extract(event_json,'$.context.message_state') IS NOT 'recalled'
+                 AND coalesce(json_extract(event_json,'$.context.truncated'),0)=0
+                 AND coalesce(json_extract(event_json,'$.context.is_truncated'),0)=0
+                 AND coalesce(json_extract(event_json,'$.content.truncated'),0)=0
                 LIMIT 1001
-            """, (at, max(end, item["t_start"] + plan.HOUR), ctx["session_id"])):
+            """, (at, max(end, item["t_start"] + plan.HOUR), ctx["session_id"]))):
+                if idx == 1000:  # The unseen tail might contain a second match.
+                    hits = 2
+                    break
                 if record["t_start"] >= end and record["kind"] != "visible_message":
+                    continue
+                if ELLIPSIS.search(record["body_text"] or ""):
                     continue
                 text = source.normalized(record["body_text"] or "")
                 if sender and record["actor"] not in ("unknown", "peer", sender) and text != source.normalized(body):

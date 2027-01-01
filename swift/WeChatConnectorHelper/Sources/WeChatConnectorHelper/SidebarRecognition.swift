@@ -12,6 +12,18 @@ struct SidebarReading: Equatable, Sendable {
 }
 
 extension NativeWeChatOCRSensor {
+    /// Use one pixel boundary for the change detector and the OCR region. At
+    /// 1x the whole navigation rail and list can be just 359 pixels wide.
+    static func sidebarCrop(_ image: CGImage, paneLeft: Double) -> CGImage? {
+        guard paneLeft.isFinite, (0.07...0.65).contains(paneLeft),
+              (300...16_384).contains(image.width), (200...16_384).contains(image.height) else { return nil }
+        let width = Int(floor(paneLeft * Double(image.width)))
+        guard (200...4_096).contains(width), width * image.height <= 16_777_216,
+              let part = image.cropping(to: CGRect(x: 0, y: 0, width: width, height: image.height)),
+              part.width == width, part.height == image.height else { return nil }
+        return part
+    }
+
     /// Extract inactive, visible, complete chat rows from a WeChat 4.x main window sidebar.
     /// Operates purely in memory on a strictly bounded crop left of `paneLeft`, never OCRing
     /// the conversation body or persisting any text, image, or diagnostic output.
@@ -21,8 +33,6 @@ extension NativeWeChatOCRSensor {
 }
 
 private enum SidebarExtractor {
-    private static let maxWindowDimension = 16_384
-    private static let maxSidebarCropWidth = 4_096
     private static let maxRows = 40
     private static let maxChunkRows = 14
 
@@ -58,7 +68,7 @@ private enum SidebarExtractor {
         }
 
         var isSelectedGreen: Bool {
-            g >= 60 && (g - r) >= 16 && (g - b) >= 8 && (2 * g - r - b) >= 32
+            g >= 42 && (g - r) >= 12 && (g - b) >= 6 && (2 * g - r - b) >= 22
         }
 
         var isUnreadRed: Bool {
@@ -138,19 +148,9 @@ private enum SidebarExtractor {
     // MARK: - Stage 1: Bounded Sidebar Crop & Frame Geometry
 
     private static func locateFrame(in image: CGImage, paneLeft: Double) -> SidebarFrame? {
-        guard paneLeft.isFinite, paneLeft >= 0.07, paneLeft <= 0.65 else { return nil }
-        let fullW = image.width
-        let fullH = image.height
-        guard fullW >= 300, fullH >= 200,
-              fullW <= maxWindowDimension, fullH <= maxWindowDimension else { return nil }
-
-        // Strictly bound the crop to the left of paneLeft; conversation body pixels are never copied or OCR'd.
-        let panePx = min(fullW, Int(floor(paneLeft * Double(fullW))))
-        guard panePx >= 200, panePx <= maxSidebarCropWidth else { return nil }
-
-        guard let cropped = image.cropping(to: CGRect(x: 0, y: 0, width: panePx, height: fullH)),
-              cropped.width == panePx, cropped.height == fullH,
+        guard let cropped = NativeWeChatOCRSensor.sidebarCrop(image, paneLeft: paneLeft),
               let pixels = NativeWeChatOCRSensor.RGBABuffer(cgImage: cropped) else { return nil }
+        let fullW = image.width, fullH = image.height, panePx = cropped.width
 
         @inline(__always)
         func pixel(_ x: Int, _ y: Int) -> RGB {
@@ -712,10 +712,28 @@ private enum SidebarExtractor {
 
         var slots: [SidebarRowSlot] = []
         slots.reserveCapacity(min(maxRows, aligned.count))
+        let topClipZoneMaxY = Int((90.0 * refinedScale).rounded())
+        let siblingAvatarHeights = aligned.count >= 2 ? aligned.dropFirst().map(\.rect.height).sorted() : []
 
-        for candidate in aligned {
+        for (candidateIndex, candidate) in aligned.enumerated() {
             guard slots.count < maxRows else { break }
             let a = candidate.rect
+
+            // Guard top-clipped first row even when the search header has no horizontal divider hairline:
+            // any scroll-clip that reaches the title first slices the top of the square avatar.
+            if candidateIndex == 0 && a.minY <= topClipZoneMaxY {
+                let expectedH: Double = siblingAvatarHeights.isEmpty
+                    ? Double(a.width)
+                    : Double(siblingAvatarHeights[siblingAvatarHeights.count / 2])
+                let shortfall = max(Double(a.width), expectedH) - Double(a.height)
+                if shortfall >= max(2.0, 2.0 * refinedScale) {
+                    continue
+                }
+                let bottomAnchoredTop = a.maxY + (rowHeight - Int(expectedH.rounded())) / 2 - rowHeight
+                let clipTol = max(2, Int((2.0 * refinedScale).rounded()))
+                guard bottomAnchoredTop >= frame.listTop - clipTol else { continue }
+            }
+
             let rawTop = Int((a.midY - Double(rowHeight) * 0.5).rounded())
             let rawBottom = rawTop + rowHeight
 
@@ -765,6 +783,17 @@ private enum SidebarExtractor {
                 bgRGB: rowBg,
                 unreadBadge: unreadBadge
             ))
+        }
+
+        // Guard unfocused/gray selected rows even when most visible rows are pinned (shifting canvasRGB
+        // toward pinned luma). Keep normal and pinned neutral rows (delta <= 18 from base polarity).
+        if slots.count >= 2 {
+            let isLight = frame.canvasRGB.luma >= 128
+            if isLight, let baseLuma = slots.map(\.bgRGB.luma).max() {
+                slots.removeAll { baseLuma - $0.bgRGB.luma >= 19 }
+            } else if !isLight, let baseLuma = slots.map(\.bgRGB.luma).min() {
+                slots.removeAll { $0.bgRGB.luma - baseLuma >= 19 }
+            }
         }
 
         return slots
@@ -858,9 +887,10 @@ private enum SidebarExtractor {
         let m = probes.count / 2
         let bg = RGB(r: rs[m], g: gs[m], b: bs[m])
 
-        // Row backdrop must be neutral and share light/dark polarity with the sidebar canvas.
-        guard bg.chroma <= 22, !bg.isSelectedGreen,
-              abs(bg.luma - frame.canvasRGB.luma) <= 45 else { return nil }
+        // Row backdrop must be neutral and close to the sidebar canvas (allows normal and pinned rows
+        // with Δluma ≈ 9–15, while rejecting colored highlights and unfocused gray selection rows Δluma ≥ 19).
+        guard bg.chroma <= 16, !bg.isSelectedGreen,
+              abs(bg.luma - frame.canvasRGB.luma) <= 18 else { return nil }
 
         // Left and right margins of an unoccluded row must agree with the row backdrop.
         if leftX < avatar.minX - 2 {
@@ -931,6 +961,7 @@ private enum SidebarExtractor {
         var ry0 = by1
         var ry1 = by0
         var redCount = 0
+        var outsideRedCount = 0
 
         for y in by0..<by1 {
             for x in bx0..<bx1 {
@@ -940,10 +971,21 @@ private enum SidebarExtractor {
                     ry0 = min(ry0, y)
                     ry1 = max(ry1, y + 1)
                     redCount += 1
+                    if y < avatar.minY || x >= avatar.maxX {
+                        outsideRedCount += 1
+                    }
                 }
             }
         }
         guard redCount > 0, rx1 > rx0, ry1 > ry0 else { return nil }
+
+        // A real unread badge protrudes outside the avatar top or right edge into the row margin/gutter.
+        // Red graphics confined inside the avatar bounds must never be mistaken for an unread badge.
+        let minProtrude = max(2, Int((2.5 * scale).rounded()))
+        let minOutsideRed = max(6, Int((6.0 * scale * scale).rounded()))
+        let protrudesTop = ry0 <= avatar.minY - minProtrude
+        let protrudesRight = rx1 >= avatar.maxX + minProtrude
+        guard (protrudesTop || protrudesRight), outsideRedCount >= minOutsideRed else { return nil }
 
         let rw = rx1 - rx0
         let rh = ry1 - ry0
@@ -979,11 +1021,6 @@ private enum SidebarExtractor {
         guard whiteCount >= minWhite, redCount * 100 >= (rw * rh) * 30, interiorRed >= minWhite else {
             return nil
         }
-
-        // Badge should overlap the top-right corner of the avatar (not sit deep inside avatar art).
-        let protrudesOrCorner = ry0 <= avatar.minY + max(2, Int((4.0 * scale).rounded()))
-            || rx1 >= avatar.maxX - max(2, Int((4.0 * scale).rounded()))
-        guard protrudesOrCorner else { return nil }
 
         return PixelRect(minX: rx0, minY: ry0, maxX: rx1, maxY: ry1)
     }
@@ -1391,7 +1428,7 @@ private enum SidebarExtractor {
                     frame: frame
                 )
                 timestampMinX = est.minX
-                if split.adjacentWithoutSpace && !est.foundCleanGap {
+                if !est.foundCleanGap {
                     mergedWithoutGap = true
                 }
                 let adjustedMaxX = max(last.rect.minX + 1, (timestampMinX ?? last.rect.maxX) - 2)
@@ -1926,6 +1963,25 @@ private enum SidebarExtractor {
         return nil
     }
 
+    private static func estimatedTimestampWidth(_ timePart: String, obsHeight: Double, scale: Double) -> Double {
+        let em = max(9.5 * scale, min(obsHeight * 0.85, 14.0 * scale))
+        var units = 0.0
+        for scalar in timePart.unicodeScalars {
+            if scalar.properties.isWhitespace {
+                units += 0.32
+            } else if (0x4E00...0x9FFF).contains(scalar.value) || (0x3000...0x303F).contains(scalar.value)
+                        || (0xFF00...0xFFEF).contains(scalar.value)
+            {
+                units += 1.02
+            } else if scalar.value < 128 && (scalar == ":" || scalar == "/" || scalar == "-" || scalar == "." || scalar == ",") {
+                units += 0.36
+            } else {
+                units += 0.62
+            }
+        }
+        return max(em * 1.4, units * em)
+    }
+
     private static func estimateMergedTimestampMinX(
         obs: SidebarObservation,
         titlePart: String,
@@ -1933,15 +1989,43 @@ private enum SidebarExtractor {
         row: SidebarRowSlot,
         frame: SidebarFrame
     ) -> (minX: Int?, foundCleanGap: Bool) {
-        // Locate the widest clean column gap in the right half of the merged box to separate title ink from timestamp ink.
-        let searchStart = obs.rect.minX + (obs.rect.width * 35) / 100
-        let searchEnd = obs.rect.maxX - max(8, Int((Double(obs.rect.height) * 0.6).rounded()))
-        guard searchEnd > searchStart + 4 else { return (nil, false) }
+        // Anchor the search to the expected width of `timePart` from the observation's rightmost ink so an
+        // internal title space or fullwidth CJK punctuation gap (e.g. "、") cannot masquerade as the gap before the timestamp.
+        var obsInkMaxX = obs.rect.maxX
+        for x in stride(from: obs.rect.maxX - 1, through: obs.rect.minX, by: -1) {
+            var hasInk = false
+            for y in obs.rect.minY..<obs.rect.maxY {
+                if frame.rgb(x: x, y: y).maxDiff(row.bgRGB) >= 18 {
+                    hasInk = true
+                    break
+                }
+            }
+            if hasInk {
+                obsInkMaxX = x + 1
+                break
+            }
+        }
 
+        let estTimeW = estimatedTimestampWidth(timePart, obsHeight: Double(obs.rect.height), scale: frame.scale)
+        let minTimeW = max(8.0 * frame.scale, estTimeW * 0.58 - 4.0 * frame.scale)
+        let maxTimeW = estTimeW * 1.40 + 6.0 * frame.scale
+        let minGapLen = max(5, Int((5.0 * frame.scale).rounded()))
+
+        let winStart = max(obs.rect.minX + (obs.rect.width * 30) / 100, obsInkMaxX - Int(maxTimeW.rounded()))
+        let winEnd = min(
+            obs.rect.maxX - max(6, Int((Double(obs.rect.height) * 0.5).rounded())),
+            obsInkMaxX - Int(minTimeW.rounded())
+        )
+        guard winEnd > winStart else { return (nil, false) }
+
+        // Begin scanning slightly left of winStart so a wide gap ending inside [winStart...winEnd] is measured cleanly.
+        let scanStart = max(obs.rect.minX + 1, winStart - max(minGapLen * 2, Int((16.0 * frame.scale).rounded())))
         var bestGapStart = -1
+        var bestGapEnd = -1
         var bestGapLen = 0
         var curStart = -1
-        for x in searchStart..<searchEnd {
+
+        for x in scanStart...min(obs.rect.maxX - 1, winEnd) {
             var hasInk = false
             for y in obs.rect.minY..<obs.rect.maxY {
                 if frame.rgb(x: x, y: y).maxDiff(row.bgRGB) >= 18 {
@@ -1952,19 +2036,21 @@ private enum SidebarExtractor {
             if !hasInk {
                 if curStart < 0 { curStart = x }
             } else if curStart >= 0 {
-                let len = x - curStart
-                if len >= bestGapLen {
+                let gapEnd = x
+                let len = gapEnd - curStart
+                if gapEnd >= winStart && gapEnd <= winEnd && len >= minGapLen && len >= bestGapLen {
                     bestGapLen = len
                     bestGapStart = curStart
+                    bestGapEnd = gapEnd
                 }
                 curStart = -1
             }
         }
-        if bestGapStart >= 0 && bestGapLen >= max(5, Int((5.0 * frame.scale).rounded())) {
-            return (bestGapStart + bestGapLen, true)
+        if bestGapStart >= 0 && bestGapEnd > bestGapStart {
+            return (bestGapEnd, true)
         }
 
-        // Proportional fallback if title and timestamp are practically touching.
+        // No clean gap at the true timestamp boundary -> merged title and timestamp are crowded/clipped.
         let ratio = Double(titlePart.count) / Double(max(1, titlePart.count + timePart.count + 1))
         return (obs.rect.minX + Int((Double(obs.rect.width) * ratio).rounded()), false)
     }

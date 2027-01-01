@@ -405,12 +405,15 @@ if CommandLine.arguments.contains("--local-archive") {
     let result = LocalSupplement.perform(.archive, root: root) {
         CaptureBoundary.sessionAvailable() && !CaptureBoundary.paused(in: root) && LocalSupplement.personalMode(root)
     }
-    let summary: [String: Any] = ["ok": result.ok, "status": result.status,
+    // The import may have committed readable files while reporting other
+    // unavailable files. Keep that warning, without signaling a failed commit.
+    let completed = result.ok || result.status == "degraded"
+    let summary: [String: Any] = ["ok": completed, "status": result.status,
                                   "created": result.created, "skipped": result.skipped]
     if let json = try? JSONSerialization.data(withJSONObject: summary) {
         print(String(decoding: json, as: UTF8.self))
     }
-    exit(result.ok ? 0 : 1)
+    exit(completed ? 0 : 1)
 }
 
 let defaultState = URL(fileURLWithPath: dataDirPath)

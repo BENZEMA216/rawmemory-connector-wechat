@@ -24,7 +24,7 @@ from context_hub.atomic_io import read_regular_bytes_bounded
 from context_hub.capture_intervals import pause_windows
 from context_hub.models import now_ms
 from context_hub.personal_mode import read_mode
-from context_hub.privacy import detect_secrets
+from context_hub.privacy import OUTBOUND_SENSITIVE_PATTERNS, detect_secrets
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 from sync_inbox import load_plugin_config, validate_plugin_config
@@ -94,10 +94,25 @@ MASKED = re.compile(
     r"|(?:你|您)?(?:收到|有)了?一条新?消息[。！!]?|(?:you have received a )?new message[.!]?",
     re.IGNORECASE,
 )
+NON_TEXT = re.compile(
+    r"[\[【]\s*(?:草稿|语音通话|视频通话|微信红包|红包|合并转发|位置|链接|名片|文件|图片|视频|语音|"
+    r"聊天记录|表情|动画表情|小程序|转账|音乐|draft|(?:voice|video|audio)(?:\s+(?:call|message))?|"
+    r"location|red\s*(?:packet|envelope)|transfer|(?:contact\s*)?card|mini\s*(?:program|app)|"
+    r"sticker|image|photo|file|link|emoji|chat\s*history|payment)\s*[\]】]", re.IGNORECASE
+)
+DRAFT = re.compile(
+    r"(?:^|[:：])\s*(?:[\[({【「『]\s*(?:草稿|draft)\s*[\])}】」』]?|(?:草稿|draft)\s*[\])}】」』:：])",
+    re.IGNORECASE,
+)
+CREDENTIAL_PATTERNS = tuple(pat for key, pat in OUTBOUND_SENSITIVE_PATTERNS
+                            if key in {"bce_key", "labeled_api_key", "labeled_password", "unlock_passcode"})
 CREDENTIAL = re.compile(
     r"验证码|校验码|动态(?:口令|密码|码)|一次性密码|登录码|安全码|密码\s*[:：=]|"
-    r"\b(?:otp|passcode|verification code|login code|one[- ]time (?:password|code)|password\s*[:=])\b"
-    r"|^\s*\d{4,8}\s*$|https?://[^/\s]+:[^/\s]+@",
+    r"(?<![a-z0-9_])(?:otp|passcode|verification\s+code|login\s+code|one[- ]time\s+(?:password|code))(?![a-z0-9_])"
+    r"|(?<![a-z0-9_])(?:password|passwd|pwd|api[_ -]?key|(?:access[_ -]?|refresh[_ -]?|auth[_ -]?)?token|secret|pin|2fa)"
+    r"(?![a-z0-9_])\s*(?:[:=]|is\b|是|为)"
+    r"|(?:口令|密码|密钥|令牌)\s*(?:[:=]|是|为)"
+    r"|^\s*(?:\d[ \t-]?){4,8}\s*$|https?://[^/\s]+:[^/\s]+@",
     re.IGNORECASE,
 )
 RECALL = re.compile(
@@ -267,7 +282,7 @@ def policy(root: Path, *, require_catchup: bool = False, require_sidebar: bool =
         if not os.path.lexists(path):
             path = root / "inbox/chat/chat_allowlist.json"
     raw = strict_json(path)
-    if require_catchup:
+    if require_catchup or require_sidebar:
         if not validate_plugin_config(raw):
             raise GuardError("config_invalid", "Malformed settings")
         if "notification_catchup_enabled" in raw and type(raw["notification_catchup_enabled"]) is not bool:
@@ -284,7 +299,7 @@ def policy(root: Path, *, require_catchup: bool = False, require_sidebar: bool =
             raise ValueError("Sidebar previews disabled")
     elif (
         not cfg["ambient_notif_enabled"]
-        or raw.get("ambient_notif_enabled") is not True
+        or raw.get("ambient_notif_enabled", require_catchup) is not True
         or not cfg["notif_capture_all_local_only"]
     ):
         raise GuardError("broad_notifications_disabled", "Broad notifications have not been enabled")
@@ -303,8 +318,12 @@ def policy(root: Path, *, require_catchup: bool = False, require_sidebar: bool =
     until, windows = pause_windows(root, read_only=True)
     if until > now_ms():
         raise GuardError("paused", "Paused")
+    legacy_file = root / "inbox/chat/chat_allowlist.json"
+    legacy_raw = strict_json(legacy_file) if os.path.lexists(legacy_file) else {}
+    if not validate_plugin_config(legacy_raw):
+        raise GuardError("config_invalid", "Invalid legacy settings")
     excluded = set()
-    for group in (legacy, raw):
+    for group in (legacy, legacy_raw, raw):
         if require_sidebar or require_catchup:
             if group.get("default_allowed_tier") == "redacted":
                 raise GuardError("chat_unavailable", "Redacted scope")
@@ -323,7 +342,9 @@ def policy(root: Path, *, require_catchup: bool = False, require_sidebar: bool =
         "names": cfg["session_display_names"],
         "excluded": sorted(excluded),
         "windows": windows,
-        "scope": digest([raw, legacy, overrides_map.get(PLUGIN)]),
+        "legacy_bindings": legacy_raw.get("session_aliases", {}),
+        "legacy_names": legacy_raw.get("session_display_names", {}),
+        "scope": digest([raw, legacy, legacy_raw, overrides_map.get(PLUGIN)]),
     }
     if require_catchup:
         result["notification_catchup_enabled"] = True
@@ -432,10 +453,13 @@ def blocked(row: Notice, body: str) -> str | None:
     ):
         return "system"
     clean = "".join(c for c in body if unicodedata.category(c) != "Cf").strip()
-    if not clean or MASKED.fullmatch(clean) or clean.startswith("[草稿]"):
+    clean = unicodedata.normalize("NFKC", clean)
+    if (not clean or MASKED.fullmatch(clean) or NON_TEXT.search(clean) or DRAFT.search(clean)
+            or re.fullmatch(r"(?:你|您)?有(?:一|\d+)条未读消息[。!]?", clean)):
         return "placeholder"
     all_text = unicodedata.normalize("NFKC", row.title + "\n" + row.body)
     plain = "".join(c for c in all_text if unicodedata.category(c) != "Cf")
-    if detect_secrets(plain) or CREDENTIAL.search(plain) or CREDENTIAL.fullmatch(clean):
+    if (detect_secrets(plain) or CREDENTIAL.search(plain) or CREDENTIAL.fullmatch(clean)
+            or any(pattern.search(plain) for pattern in CREDENTIAL_PATTERNS)):
         return "protected"
     return None

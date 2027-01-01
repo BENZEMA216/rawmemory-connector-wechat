@@ -131,7 +131,8 @@ class SidebarTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.send(row())
         self.configure()
-        self.assertEqual(self.send(row(), observed=now_ms() - 90000)["created"], 0)
+        with self.assertRaisesRegex(ValueError, "Expired"):
+            self.send(row(), observed=now_ms() - 90000)
         p = self.root / "privacy_pause_history.json"
         p.write_text(json.dumps({"paused_until_ms": 0, "intervals": [[self.time, self.time + 1]]}))
         (self.root / "privacy_pause.json").write_text(json.dumps(
@@ -161,3 +162,120 @@ class SidebarTests(unittest.TestCase):
         self.assertEqual(self.send(row("另一个房间"))["created"], 0)
         active, = self.query()
         self.assertEqual(active["kind"], "notification_message")
+
+    def test_visible_weekday_and_month_labels_use_local_calendar(self):
+        # Saturday after New Year. A yearless December date lies in the previous year.
+        dt0 = dt.datetime(2027, 1, 2, 23, 55, 10)
+        stamp = int(dt0.timestamp() * 1000)
+        for expected, labels in [
+            ("2026-12-31 00:00", ("星期四", "周四", "Thu", "Thursday", "12/31", "26.12.31", "12月31日",
+                                  "2026年12月31号", "Dec 31", "December 31, 2026")),
+            ("2027-01-01 00:00", ("昨日", "昨天", "Yesterday", "Jan. 1", "1-1", "周五")),
+            ("2027-01-02 00:00", ("凌晨12:00", "12:00 AM")),
+            ("2027-01-02 11:20", ("早上11:20", "上午11:20")),
+            ("2027-01-02 12:30", ("中午12:30", "12:30PM")),
+            ("2027-01-02 13:30", ("下午1:30", "中午1:30", "1:30 pm")),
+            ("2027-01-02 21:05", ("晚上 9：05", "9:05PM")),
+        ]:
+            for label in labels:
+                with self.subTest(label=label):
+                    a, b = side.interval(label, stamp)
+                    self.assertEqual(dt.datetime.fromtimestamp(a / 1000).strftime("%Y-%m-%d %H:%M"), expected)
+                    self.assertEqual(b - a, (60 if ":" in label or "：" in label else 86400) * 1000)
+        for label in ("刚刚", "Just now"):
+            a, b = side.interval(label, stamp)
+            self.assertLessEqual(a, stamp - 60_000)
+            self.assertLessEqual(b, stamp + 1)
+            self.assertGreater(b, stamp)
+        for label in ("2027/1/3", "2026年13月32日", "22:60", "14:30 pm", "下午2:30 AM",
+                      "11:23 rubbish", "2027/01/02 23:56", "Saturday", "nil"):
+            with self.assertRaises(ValueError, msg=label):
+                side.interval(label, stamp)
+
+    def test_coarse_label_permissions_and_rescan(self):
+        previous = dt.datetime.now().date() - dt.timedelta(days=3)
+        day = previous.strftime("%Y/%m/%d")
+        weekday = "周" + "一二三四五六日"[previous.weekday()]
+        x = {**row(), "timeLabel": weekday}
+        t = int(dt.datetime.combine(previous, dt.time(12, 46)).timestamp() * 1000)
+        scope = {"windows": [(t, t + 1)], "bindings": {}, "names": {}, "excluded": []}
+        self.assertIsNone(side._parse(x, now_ms(), scope))
+        self.assertEqual(self.send(x)["created"], 1)
+        self.assertEqual(self.send({**x, "timeLabel": day})["created"], 0)
+        self.assertEqual(len(self.query()), 1)
+
+
+    def test_late_disable_rolls_back_preview_in_index_and_replay(self):
+        first = side._settings
+        reads = 0
+
+        def switch(root):
+            nonlocal reads
+            current = first(root)
+            reads += 1
+            if reads == 2:
+                self.configure(sidebar_previews_enabled=False)
+            return current
+
+        with patch.object(side, "_settings", side_effect=switch), self.assertRaises(ValueError):
+            self.send(row(), row("第二样例群"))
+        self.assertEqual(self.query(), [])
+        self.assertFalse(any((self.root / "raw").rglob("wechat.jsonl")))
+        self.store.close()
+        (self.root / "hub.sqlite3").unlink()
+        self.store = HubStore(self.root)
+        self.addCleanup(self.store.close)
+        self.store.rebuild_from_l0()
+        self.assertEqual(self.query(), [])
+
+    def test_cover_only_complete_body_and_never_another_fragment(self):
+        sample = {**row(body="成员：会议材料准备齐全…"), "truncated": True}
+        self.assertEqual(self.send(sample)["created"], 1)
+        session = {"session_id": source.sid("样例社团"), "session_name": "样例社团"}
+        self.message(content={"text": "会议材料准备齐全了请耐心…"})
+        self.message(kind="visible_message", context={**session, "truncated": True})
+        self.assertEqual(side.coverage(self.root)["preview_only"], 1)
+        self.message(kind="message")
+        self.assertEqual(side.coverage(self.root)["matched"], 1)
+
+    def test_private_inputs_not_reclassified_by_sender_prefix(self):
+        for text in ("[语音通话] 通话时长 02:05", "[视频通话] 未接通", "[微信红包] 测试",
+                     "[Location] Example", "[Transfer] money", "[Contact Card] Example",
+                     "[Red Packet] test", "[Mini Program] test", "[合并转发] 新消息",
+                     "token=synthetic_example_value", "api_key: ExampleSyntheticOnlyNotReal",
+                     "登录passcode是x", "我的password:dummy", "示例OTP是短码", "[Draft] unfinished",
+                     "「草稿」尚未发送", "(草稿) 不应记录", "草稿] 还有缺口", "draft: do not post"):
+            self.assertEqual(self.send(row(body="成员：" + text))["created"], 0, text)
+
+    def test_chatroom_identifier_and_legacy_restriction(self):
+        title = "样例社团"
+        keys = {source.sid(title): "1001@chatroom"}
+        self.configure(session_aliases=keys)
+        self.assertEqual(self.send(row())["created"], 1)
+        self.assertEqual(self.query()[0]["context"]["session_id"], "1001@chatroom")
+        older = self.root / "inbox/chat/chat_allowlist.json"
+        older.parent.mkdir(exist_ok=True, parents=True)
+        for extra in ({"exclude_sessions": ["1001@chatroom"]},
+                      {"session_tiers": {"1001@chatroom": "redacted"}},
+                      {"session_aliases": {source.sid(title): "1002@chatroom"}}):
+            older.write_text(json.dumps({"session_aliases": keys, **extra}))
+            self.assertEqual(self.send(row(body="会议时间更新"))["created"], 0)
+        self.configure()
+        older.write_text(json.dumps({"session_aliases": keys, "exclude_sessions": ["1001@chatroom"]}))
+        self.assertEqual(self.send(row(body="会议地点更新"))["created"], 0)
+
+    def test_orphan_structured_recall_prevents_capture(self):
+        self.message(kind="message_recall", actor="system", content={"text": "[Message withdrawn]"},
+                     context={"session_id": source.sid("样例社团"), "session_name": "样例社团",
+                              "recalled": True, "recalled_source_id": "example"})
+        self.assertEqual(self.send(row())["created"], 0)
+
+    def test_preview_undo_ignores_rows_observed_after_owner_review(self):
+        self.assertEqual(self.send(row())["created"], 1)
+        selected = frozenset(x["id"] for x in self.query())
+        self.assertEqual(side.undo(self.root, selected_ids=selected)["reversible"], 1)
+        self.assertEqual(self.send(row("后来观察到的样例"))["created"], 1)
+        self.assertEqual(side.undo(self.root, preview_only=False, selected_ids=selected)["reverted"], 1)
+        remaining, = self.query()
+        self.assertNotIn(remaining["id"], selected)
+        self.assertEqual(remaining["context"]["session_name"], "后来观察到的样例")

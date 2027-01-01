@@ -310,6 +310,11 @@ def load_plugin_config(data_dir: Path | str, *, migrate: bool = True) -> dict:
         return default_plugin_config()
     if l_status == "invalid" or l_raw is None or l_bytes is None:
         return fail_closed_plugin_config()
+    # A marker in the shared inbox cannot opt this plugin in to a new input.
+    supplements = {"notification_catchup_enabled", "sidebar_previews_enabled", "local_archive_dirs"}
+    if supplements.intersection(l_raw):
+        l_raw = {k: v for k, v in l_raw.items() if k not in supplements}
+        l_bytes = json.dumps(l_raw, ensure_ascii=False).encode("utf-8")
     if migrate:
         outcome = _atomic_migrate_if_absent(root, l_bytes)
         if outcome == "already_exists":

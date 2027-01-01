@@ -534,7 +534,7 @@ final class DaemonHealthTracker: @unchecked Sendable {
             state.supplements[key + "runs", default: 0] += 1
             state.supplements[key + "created", default: 0] += result.created
             state.supplements[key + "skipped", default: 0] += result.skipped
-            if !result.ok { state.supplements[key + "failed", default: 0] += 1 }
+            if result.failed { state.supplements[key + "failed", default: 0] += 1 }
             state.supplements[key + "last_at_ms"] = Int(Self.nowMs())
             state.supplementState[key + "status"] = result.status
         }

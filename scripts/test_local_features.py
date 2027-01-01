@@ -1,5 +1,6 @@
 """Connector settings must be explicit, independent booleans."""
 import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -17,6 +18,22 @@ class LocalFeatures(unittest.TestCase):
                 self.assertFalse(config.validate_plugin_config({item: bad}))
             self.assertIs(config._normalize_plugin_config({item: True})[item], True)
             self.assertIs(config.fail_closed_plugin_config()[item], False)
+
+    def test_legacy_migration_does_not_opt_in_to_new_readers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            p = root / "inbox/chat/chat_allowlist.json"
+            p.parent.mkdir(parents=True)
+            legacy = {"watch_dirs": ["/tmp/legacy-synthetic"], "sidebar_previews_enabled": True,
+                      "notification_catchup_enabled": True, "local_archive_dirs": ["/tmp/local-synthetic"]}
+            p.write_text(json.dumps(legacy))
+            for migrate in (False, True, False):
+                c = config.load_plugin_config(root, migrate=migrate)
+                self.assertFalse(c["sidebar_previews_enabled"])
+                self.assertFalse(c["notification_catchup_enabled"])
+                self.assertEqual(c["local_archive_dirs"], [])
+                self.assertEqual(c["watch_dirs"], legacy["watch_dirs"])
+                self.assertEqual(json.loads(p.read_text()), legacy)
 
     def test_local_import_stays_out_of_the_ordinary_inbox(self):
         key = 'local_archive_dirs'

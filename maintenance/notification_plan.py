@@ -50,16 +50,31 @@ def canonical(sid, aliases):
     return route[-1] if route else sid
 
 
+def historical_targets(keys, legacy):
+    """Traverse old identifiers only as evidence against capture or duplication."""
+    targets = set()
+    for key in keys:
+        if key in legacy:
+            targets.update(path_to_session(key, legacy))
+    return targets
+
+
 def binding(notice, policy):
     n = source.display(notice.title)
     aliases = policy["bindings"]
     original = source.sid(n)
     keys = {original, source.key(n), source.compact_mixed(n), n}
-    routes = [path_to_session(k, aliases) for k in keys if k in aliases] or [(original,)]
+    legacy = policy.get("legacy_bindings", {})
+    old_routes = [path_to_session(k, legacy) for k in keys if k in legacy]
+    routes = [path_to_session(k, aliases) for k in keys if k in aliases]
+    if old_routes and (not all(old_routes) or not all(routes)
+                       or len({p[-1] for p in old_routes + routes}) > 1):
+        return None
+    routes = routes or [(original,)]
     if not all(routes) or len({p[-1] for p in routes}) != 1:
         return None
     session = routes[0][-1]
-    if not re.fullmatch(r"[\w:.-]{1,180}", session):
+    if not re.fullmatch(r"[\w:@.-]{1,180}", session):
         return None
     name = policy["names"].get(session) or n
     keys.update(x for route in routes for x in route)
@@ -79,6 +94,9 @@ def binding(notice, policy):
     for legacy_k in legacy_alias_keys:
         if legacy_k in aliases:
             restriction_targets.update(path_to_session(legacy_k, aliases))
+    restriction_targets.update(historical_targets(restriction_targets, legacy))
+    legacy_names = policy.get("legacy_names", {})
+    restriction_targets.update({legacy_names[k] for k in restriction_targets if k in legacy_names})
     if any(rk in policy["excluded"] for x in restriction_targets for rk in source.restriction_keys(x)):
         return None
     if name != n and source.blocked(source.Notice("", 0, name, notice.body), notice.body):
@@ -106,8 +124,20 @@ class Existing:
         )
 
 
+def room_index(db):
+    """One global ambiguity check per frame, even when it contains many dates."""
+    return tuple(db.execute("""
+        SELECT DISTINCT json_extract(event_json,'$.context.session_id'),
+                        json_extract(event_json,'$.context.session_name'),
+                        json_extract(event_json,'$.context.is_group')
+          FROM raw_events WHERE source='wechat' AND deleted=0
+           AND kind IN ('message','notification_message','visible_message')
+           AND json_valid(event_json)
+    """))
+
+
 class History:
-    def __init__(self, root: Path, db: sqlite3.Connection, notices, policy, *, window_notices=None):
+    def __init__(self, root: Path, db: sqlite3.Connection, notices, policy, *, window_notices=None, rooms=None):
         self.aliases = policy["bindings"]
         self.identities = defaultdict(set)
         self.items = defaultdict(list)
@@ -115,8 +145,9 @@ class History:
         self.native = set()
         self.current = set()
         self.removed = set()
-        self.recalled = set()
-        self.recalled_folded = set()
+        self.legacy = policy.get("legacy_bindings", {})
+        self.recalled = {}
+        self.recalled_folded = {}
         self.groups = set()
         self.deliveries = defaultdict(list)
         for notice in notices:
@@ -125,24 +156,17 @@ class History:
             if source.RECALL.search(notice.body):
                 resolved = binding(notice, policy)
                 if resolved:
-                    self.recalled.add(resolved[0])
+                    self.recalled[resolved[0]] = max(notice.time, self.recalled.get(resolved[0], 0))
                 fk = source.restriction_key(notice.title)
                 if fk:
-                    self.recalled_folded.add(fk)
+                    self.recalled_folded[fk] = max(notice.time, self.recalled_folded.get(fk, 0))
         target = notices if window_notices is None else window_notices
         if not target:
             return
         pad = HOUR if window_notices is None else 2 * HOUR
         start = min(x.time for x in target) - pad
         end = max(x.time for x in target) + pad
-        for s, name, grouped in db.execute("""
-            SELECT DISTINCT json_extract(event_json,'$.context.session_id'),
-                            json_extract(event_json,'$.context.session_name'),
-                            json_extract(event_json,'$.context.is_group')
-              FROM raw_events WHERE source='wechat' AND deleted=0
-               AND kind IN ('message','notification_message','visible_message')
-               AND json_valid(event_json)
-        """):
+        for s, name, grouped in room_index(db) if rooms is None else rooms:
             if isinstance(s, str) and s and isinstance(name, str) and name:
                 session = canonical(s, self.aliases)
                 self.identities[source.key(name)].add(session)
@@ -164,7 +188,7 @@ class History:
                    json_extract(event_json,'$.context.is_group') AS grouped,
                    json_extract(event_json,'$.context.message_state') AS state
               FROM raw_events WHERE source='wechat' AND t_start BETWEEN ? AND ?
-                AND kind IN ('message','notification_message','visible_message')
+                AND kind IN ('message','notification_message','visible_message','message_recall')
         """,
             (start, end),
         ):
@@ -183,7 +207,7 @@ class History:
                 r["body_text"],
                 r["actor"],
                 removed,
-                r["recalled"] or r["state"] == "recalled",
+                r["kind"] == "message_recall" or r["recalled"] or r["state"] == "recalled",
                 r["side"] == "self",
                 r["grouped"],
                 r["source_id"] if r["kind"] == "notification_message" else None,
@@ -202,6 +226,7 @@ class History:
                     "message",
                     "notification_message",
                     "visible_message",
+                    "message_recall",
                 }:
                     continue
                 t = entry["t_start"]
@@ -219,7 +244,7 @@ class History:
                     entry.get("content", {}).get("text"),
                     entry.get("actor"),
                     l0_removed,
-                    ctx.get("recalled") or ctx.get("message_state") == "recalled",
+                    entry["kind"] == "message_recall" or ctx.get("recalled") or ctx.get("message_state") == "recalled",
                     ctx.get("bubble_side") == "self",
                     ctx.get("is_group"),
                     entry["provenance"]["source_id"] if entry["kind"] == "notification_message" else None,
@@ -240,8 +265,10 @@ class History:
             actor or "",
             banner,
             max(at, observed) if (
-                recall and kind == "visible_message" and mode == "apple_vision_ocr_native_app"
-                and evidence == "visible_screen" and source.RECALL.search(text or "")
+                recall and (kind, mode, evidence) in {
+                    ("visible_message", "apple_vision_ocr_native_app", "visible_screen"),
+                    ("notification_message", "macos_notification_ax_native_app", "os_notification"),
+                } and source.RECALL.search(text or "")
                 and type(observed) is int and 0 < observed and abs(at - observed) < 60_000
             ) else None,
         )
@@ -283,7 +310,8 @@ class History:
         folded = source.restriction_key(notice.title)
         if self.identities.get(label) and self.identities[label] != {sid}:
             return "ambiguous", None
-        if sid in self.recalled or (folded and folded in self.recalled_folded) or source.RECALL.search(notice.body):
+        last_recall = max(self.recalled.get(sid, 0), self.recalled_folded.get(folded, 0))
+        if (last_recall and notice.time <= last_recall + 60_000) or source.RECALL.search(notice.body):
             return "withdrawn", None
         if native_id(notice) in self.removed or replay_guards.deleted_native(
             db, "wechat", CONNECTOR, native_id(notice)
@@ -306,6 +334,7 @@ class History:
         legacy_display = " ".join(display.translate(source.STRIP_DOT_CONFUSABLES).split())
         legacy_sids = {s for s in (source.legacy_sid(notice.title), source.legacy_sid(name)) if s}
         sessions = {sid, source.sid(notice.title)} | legacy_sids
+        sessions.update(historical_targets(sessions | {label, display, folded}, self.legacy))
         sessions.update(k for k in self.aliases if canonical(k, self.aliases) == sid)
         legacy_alias_keys = legacy_sids | {
             k for k in (folded, source.compact_mixed(legacy_display), legacy_display) if k
@@ -334,7 +363,7 @@ class History:
                 return "withdrawn", None
         for item in entries:
             delta = abs(item.at - notice.time)
-            if delta > HOUR or item.self_sent:
+            if delta > HOUR or (item.self_sent and not item.recall):
                 continue
             if item.deleted and delta <= 3000:
                 return "withdrawn", None

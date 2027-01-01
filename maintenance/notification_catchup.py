@@ -118,6 +118,9 @@ def _catchup_result(
         "selected": int(selected),
         "deferred": int(deferred),
         "created": int(created),
+        # In-window records accounted for by policy or prior receipts.
+        # Never treat a deferred eligible delivery as a skipped one.
+        "skipped": max(0, int(in_window) - int(eligible)) if summary is not None else 0,
     }
     for key in _CLASSIFY_KEYS:
         if summary is not None:

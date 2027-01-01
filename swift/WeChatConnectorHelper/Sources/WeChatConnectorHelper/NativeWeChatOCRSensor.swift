@@ -327,13 +327,13 @@ final class NativeWeChatOCRSensor {
             guard stillPermitted() else { return }
             if let controls, SidebarDelivery.eligible(bundle: win.owningApplication?.bundleIdentifier,
                                                       surface: surface, title: title, policy: policy),
-               LocalSupplement.personalMode(engine.dataDir) {
+               LocalSupplement.personalMode(engine.dataDir), LocalSupplement.pluginApproved(engine.dataDir) {
                 let pane = detectPaneLeft(cgImage: image, hasSidebar: true)
                 sidebar.offer(image, paneLeft: pane, window: window, policy: policy, controls: controls,
                               observed: Int64(Date().timeIntervalSince1970 * 1000), engine: engine) { [weak self] in
                     guard let self, !self.isPaused(), CaptureBoundary.frontWindow() == window else { return false }
                     return ChatControlStamp(in: self.engine.dataDir) == controls &&
-                        LocalSupplement.personalMode(self.engine.dataDir)
+                        LocalSupplement.personalMode(self.engine.dataDir) && LocalSupplement.pluginApproved(self.engine.dataDir)
                 }
             }
             let frame = try evaluateFrame(image, surface: surface, title: title, width: win.frame.width,

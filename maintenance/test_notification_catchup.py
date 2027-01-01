@@ -45,6 +45,7 @@ EXPECTED_CATCHUP_KEYS = frozenset(
         "selected",
         "deferred",
         "created",
+        "skipped",
         "recorded",
         "withdrawn",
         "excluded",
@@ -377,7 +378,7 @@ class CatchupTests(unittest.TestCase):
         self.insert("群内原消息", title="星河·组", at_ms=self.now - 120_000)
         self.insert("撤回了一条消息", title="星河•组", at_ms=self.now - 15_000, subt="成员甲")
 
-        # 2. Too-old recall (>7d) suppresses in-window message in same chat.
+        # 2. A notice delivered a week after the recall cannot be its target.
         self.insert("另一会话消息", title="旧撤回群", at_ms=self.now - 120_000)
         self.insert("撤回了一条消息", title="旧撤回群", at_ms=self.now - catchup.MAX_AGE_MS - 60_000)
 
@@ -402,8 +403,8 @@ class CatchupTests(unittest.TestCase):
 
         res = catchup.run_catchup(self.hub, now=self.now)
         self.assertEqual(res["status"], "ok")
-        self.assertEqual(res["created"], 1)
-        self.assertEqual(res["withdrawn"], 2)
+        self.assertEqual(res["created"], 2)
+        self.assertEqual(res["withdrawn"], 1)
         self.assertEqual(res["ambiguous"], 1)
         self.assertEqual(res["possible_duplicate"], 1)
         self.assertEqual(res["recorded"], 1)
@@ -412,7 +413,52 @@ class CatchupTests(unittest.TestCase):
             for r in self.store.list_raw(agent=False, sources=["wechat"])
             if r["provenance"]["source_id"].startswith(plan.PREFIX)
         }
-        self.assertEqual(texts, {"唯一正常消息"})
+        self.assertEqual(texts, {"唯一正常消息", "另一会话消息"})
+
+    def test_prior_banner_or_live_recall_with_known_time_does_not_blacklist_room(self):
+        self.insert("撤回了一条消息", title="样例一组", offset=-300_000)
+        self.insert("会后总结已经发出", title="样例一组")
+        self.insert("不能还原", title="样例二组")
+        self.insert("撤回了一条消息", title="样例二组", offset=-30_000)
+        self.insert("新会议通知", title="样例三组")
+        self.store.ingest_event({
+            "source": "wechat", "kind": "notification_message", "actor": "peer",
+            "t_start": self.when - 180_000, "t_observed": self.when - 180_000,
+            "context": {"session_id": source.sid("样例三组"), "session_name": "样例三组",
+                        "recalled": True, "message_state": "recalled",
+                        "capture_mode": "macos_notification_ax_native_app", "evidence_type": "os_notification"},
+            "content": {"text": "成员撤回了一条消息"}, "privacy": {"tier": "local_only"},
+            "provenance": {"connector": "wechat-notification", "source_id": "os-recall-example"},
+        })
+        res = catchup.run_catchup(self.hub, now=self.now)
+        self.assertEqual((res["created"], res["withdrawn"], res["skipped"]), (2, 3, 3))
+        saved = {r["content"]["text"] for r in self.store.list_raw(agent=False, sources=["wechat"])
+                 if r["provenance"]["source_id"].startswith(plan.PREFIX)}
+        self.assertEqual(saved, {"会后总结已经发出", "新会议通知"})
+
+    def test_canonical_notification_opt_in_and_missing_default_ambient(self):
+        self.write_canonical({"notification_catchup_enabled": True, "notif_capture_all_local_only": True})
+        self.insert("明确订阅后默认开启")
+        res = catchup.run_catchup(self.hub, now=self.now)
+        self.assertEqual((res["status"], res["created"]), ("ok", 1))
+        self.configure(ambient_notif_enabled=False)
+        with patch.object(source, "read_notifications", side_effect=AssertionError):
+            self.assertEqual(catchup.run_catchup(self.hub, now=self.now)["status"], "disabled")
+
+    def test_drafts_media_and_credential_markers_across_scripts(self):
+        examples = [
+            "[Draft] Test", "【微信红包】 样例", "[Voice Call] 03:12", "[Location] Destination", "[图片] 2",
+            "有一条未读消息", "示例OTP是测试", "Your PIN is 1 2 3 4", "临时口令：example", "pwd=TestOnlyPass",
+            "token=synthetic_not_a_real_token", "access_token=example", "示例password: тест",
+            "2FA: 223541", "passcode是example", "password : example", "成员: 1 2 3 4 5 6",
+        ]
+        for n, text in enumerate(examples):
+            self.insert(text, title=f"模拟房间 {n}", offset=n * 50)
+        self.insert("二期项目 2026 年度预算", title="模拟控制组")
+        self.insert("这是一篇关于Photoshop的文章", title="模拟控制组二")
+        res = catchup.run_catchup(self.hub, now=self.now)
+        self.assertEqual((res["created"], res["skipped"]), (2, len(examples)))
+        self.assertEqual(self.store.list_raw(agent=True, sources=["wechat"]), [])
 
     def test_batch_cap_32_deferred_retry_and_no_stale_cursor_skip(self):
         base = self.now - 300_000
