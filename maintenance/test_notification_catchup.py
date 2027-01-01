@@ -62,6 +62,23 @@ EXPECTED_CATCHUP_KEYS = frozenset(
 
 
 class CatchupTests(unittest.TestCase):
+    def test_failed_ingest_before_validation_has_no_archive_and_retries_once(self):
+        self.insert("中断后可以补回的通知", title="消息恢复测试房间")
+        original = HubStore.ingest_event
+
+        def interrupt(store, payload):
+            original(store, payload)
+            raise OSError("simulated interruption before commit")
+
+        with patch.object(HubStore, "ingest_event", interrupt):
+            failed = catchup.run_catchup(self.hub, now=self.now)
+        self.assertEqual(failed["created"], 0)
+        self.assertFalse(self.store.list_raw(agent=False, sources=["wechat"]))
+        self.assertFalse(any((self.hub / "raw").rglob("wechat.jsonl")))
+        self.assertEqual(catchup.run_catchup(self.hub, now=self.now)["created"], 1)
+        self.assertEqual(catchup.run_catchup(self.hub, now=self.now)["created"], 0)
+        self.assertFalse(self.store.list_raw(agent=True, sources=["wechat"]))
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -451,6 +468,8 @@ class CatchupTests(unittest.TestCase):
             "有一条未读消息", "示例OTP是测试", "Your PIN is 1 2 3 4", "临时口令：example", "pwd=TestOnlyPass",
             "token=synthetic_not_a_real_token", "access_token=example", "示例password: тест",
             "2FA: 223541", "passcode是example", "password : example", "成员: 1 2 3 4 5 6",
+            "draft: not yet sent", "草稿】成员：等待确认", "口令 835921", "临时密码721843",
+            "Your code is 132782", "136821 is your access code", "TOTP 112 730", "api_token=example",
         ]
         for n, text in enumerate(examples):
             self.insert(text, title=f"模拟房间 {n}", offset=n * 50)

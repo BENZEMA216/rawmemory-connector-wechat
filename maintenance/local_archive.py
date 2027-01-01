@@ -90,16 +90,6 @@ _NON_PLAIN_TOKEN_RE = re.compile(
     r")(?:\s|$|[:：·\-—])",
     re.IGNORECASE,
 )
-_EXTRA_CREDENTIAL_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:otp|passcode|2fa|totp|mfa|verification\s+code|login\s+code|auth\s+code|"
-    r"security\s+code|one[- ]time\s+(?:password|code))(?![A-Za-z0-9_])"
-    r"|(?<![A-Za-z0-9_])(?:pass(?:word|wd)|pwd|pin|(?:[a-z0-9_-]*_)?(?:token|secret|api[_-]?key|"
-    r"access[_-]?key|private[_-]?key))(?![A-Za-z0-9_])\s*[:：=]\s*\S+"
-    r"|(?:口令|密码|密钥|秘钥|令牌|授权码)\s*[:：=是为]\s*[A-Za-z0-9!@#$%^&*+=._-]{4,}"
-    r"|(?:验证码|校验码|动态码|登录码|安全码|口令码|用码|code|pin|otp|2fa|passcode)\s*[:：=是]?\s*\d{4,10}(?!\d)"
-    r"|^\s*\d{4,10}\s*$",
-    re.IGNORECASE,
-)
 _CREDENTIAL_OUTBOUND_PATTERNS = tuple(
     (tag, pat)
     for tag, pat in OUTBOUND_SENSITIVE_PATTERNS
@@ -292,6 +282,7 @@ class ArchivePolicy:
     canonical_aliases: dict[str, str]
     legacy_aliases: dict[str, str]
     display_names: dict[str, str]
+    legacy_display_names: dict[str, str]
     windows: tuple[tuple[int, int], ...]
     scope: str
 
@@ -314,10 +305,7 @@ class ScanResult:
 @dataclass(frozen=True, repr=False)
 class RawFileAudit:
     non_wechat_indices: frozenset[int]
-    mixed_jsonl: bool
-    non_wechat_pairs: frozenset[tuple[int, str]]
     non_text_indices: frozenset[int]
-    non_text_pairs: frozenset[tuple[int, str]]
     raw_suppressed: dict[str, str]
 
 
@@ -339,6 +327,7 @@ class Candidate:
 
 @dataclass(frozen=True, repr=False)
 class ExistingRow:
+    event_id: str
     at: int
     session_id: str
     session_name: str
@@ -488,20 +477,32 @@ def _parse_absolute_dir_string(raw: Any) -> Path:
     return Path(cleaned)
 
 
-def _forbidden_watch_roots(root: Path, canonical_raw: dict[str, Any], legacy_raw: dict[str, Any]) -> list[Path]:
-    forbidden: list[Path] = [root, chat.default_chat_inbox_dir(root)]
-    for cfg in (canonical_raw, legacy_raw):
+def _forbidden_watch_roots(root: Path, *configs: dict[str, Any]) -> list[Path]:
+    forbidden: list[Path] = []
+    for base in (root, chat.default_chat_inbox_dir(root)):
+        forbidden.append(base)
+        try:
+            resolved_base = base.resolve(strict=False)
+            if resolved_base != base:
+                forbidden.append(resolved_base)
+        except (OSError, RuntimeError):
+            pass
+    for cfg in configs:
         for entry in cfg.get("watch_dirs") or []:
             if not isinstance(entry, str) or not entry.strip():
                 continue
-            norm = Path(os.path.normpath(os.path.expanduser(entry.strip())))
+            expanded = Path(os.path.expanduser(entry.strip()))
+            norm = Path(os.path.normpath(str(expanded)))
             if norm.is_absolute():
                 forbidden.append(norm)
+            for candidate in (expanded, norm):
+                if not candidate.is_absolute():
+                    continue
                 try:
-                    resolved = norm.resolve(strict=True)
+                    resolved = candidate.resolve(strict=False)
                     if resolved != norm:
                         forbidden.append(resolved)
-                except OSError:
+                except (OSError, RuntimeError):
                     pass
     return forbidden
 
@@ -509,12 +510,11 @@ def _forbidden_watch_roots(root: Path, canonical_raw: dict[str, Any], legacy_raw
 def _validate_archive_dirs(
     raw_dirs: Any,
     root: Path,
-    canonical_raw: dict[str, Any],
-    legacy_raw: dict[str, Any],
+    *configs: dict[str, Any],
 ) -> tuple[Path, ...]:
     if not isinstance(raw_dirs, list) or not raw_dirs or len(raw_dirs) > MAX_ARCHIVE_DIRS:
         raise LocalArchiveError("invalid_archive_dirs", "Valid non-empty local_archive_dirs is required.")
-    forbidden = _forbidden_watch_roots(root, canonical_raw, legacy_raw)
+    forbidden = _forbidden_watch_roots(root, *configs)
     validated: list[Path] = []
     for entry in raw_dirs:
         p = _parse_absolute_dir_string(entry)
@@ -563,6 +563,17 @@ def _load_policy(root: Path) -> ArchivePolicy:
     except (_Blocked, ValueError, OSError):
         raise LocalArchiveError("chat_unavailable", "Chat controls are unavailable or paused.") from None
 
+    legacy_file = root / "inbox" / "chat" / "chat_allowlist.json"
+    if os.path.lexists(legacy_file):
+        try:
+            legacy_raw = source.strict_json(legacy_file)
+        except (ValueError, TypeError, OSError):
+            raise LocalArchiveError("invalid_config", "Legacy chat configuration is unreadable.") from None
+        if not validate_plugin_config(legacy_raw):
+            raise LocalArchiveError("invalid_config", "Legacy chat configuration is invalid.")
+    else:
+        legacy_raw = {}
+
     plugins_dir = root / "plugins"
     plugins_state_path = plugins_dir / "plugins_state.json"
     if not safe_directory(plugins_dir) or not os.path.lexists(plugins_state_path):
@@ -598,11 +609,11 @@ def _load_policy(root: Path) -> ArchivePolicy:
     if until > now_ms():
         raise LocalArchiveError("paused", "Capture is currently paused.")
 
-    dirs = _validate_archive_dirs(raw.get("local_archive_dirs"), root, raw, legacy)
+    dirs = _validate_archive_dirs(raw.get("local_archive_dirs"), root, raw, legacy, legacy_raw)
 
     excluded: set[str] = set()
     redacted_sessions: set[str] = set()
-    for group in (legacy, raw):
+    for group in (legacy, legacy_raw, raw):
         if group.get("default_allowed_tier") == "redacted":
             raise LocalArchiveError(
                 "redacted_scope",
@@ -631,16 +642,31 @@ def _load_policy(root: Path) -> ArchivePolicy:
         if k.strip() and v.strip()
     }
     legacy_aliases = {
-        k.strip(): v.strip()
-        for k, v in (legacy.get("session_aliases") or {}).items()
-        if k.strip() and v.strip()
+        **{
+            k.strip(): v.strip()
+            for k, v in (legacy.get("session_aliases") or {}).items()
+            if k.strip() and v.strip()
+        },
+        **{
+            k.strip(): v.strip()
+            for k, v in (legacy_raw.get("session_aliases") or {}).items()
+            if k.strip() and v.strip()
+        },
     }
-    display_names = {
+    legacy_display_names = {
         **{
             k.strip(): v.strip()
             for k, v in (legacy.get("session_display_names") or {}).items()
             if k.strip() and v.strip()
         },
+        **{
+            k.strip(): v.strip()
+            for k, v in (legacy_raw.get("session_display_names") or {}).items()
+            if k.strip() and v.strip()
+        },
+    }
+    display_names = {
+        **legacy_display_names,
         **{
             k.strip(): v.strip()
             for k, v in (raw.get("session_display_names") or {}).items()
@@ -652,6 +678,7 @@ def _load_policy(root: Path) -> ArchivePolicy:
         [
             raw,
             legacy,
+            legacy_raw,
             overrides_map.get(PLUGIN),
             [str(d) for d in dirs],
             windows,
@@ -665,6 +692,7 @@ def _load_policy(root: Path) -> ArchivePolicy:
         canonical_aliases=canonical_aliases,
         legacy_aliases=legacy_aliases,
         display_names=display_names,
+        legacy_display_names=legacy_display_names,
         windows=windows,
         scope=scope,
     )
@@ -879,6 +907,10 @@ def _classify_raw_suppression(msg_type: str, text: str, *, explicit_non_text: bo
     return None
 
 
+def _different_platform(row: dict) -> bool:
+    return "platform" in row and str(row["platform"]).strip().casefold() != "wechat"
+
+
 def _inspect_raw_export(raw_bytes: bytes, filename: str) -> RawFileAudit:
     """Audit raw non-ZIP export bytes for platform declarations, non-text types, and suppressed IDs.
 
@@ -891,11 +923,8 @@ def _inspect_raw_export(raw_bytes: bytes, filename: str) -> RawFileAudit:
     suffix = Path(filename).suffix.casefold()
     stem = Path(filename).stem
     non_wechat_indices: set[int] = set()
-    non_wechat_pairs: set[tuple[int, str]] = set()
     non_text_indices: set[int] = set()
-    non_text_pairs: set[tuple[int, str]] = set()
     raw_suppressed: dict[str, str] = {}
-    mixed_jsonl = False
 
     if suffix == ".csv":
         text = chat._decode_chat_bytes(raw_bytes)
@@ -927,10 +956,7 @@ def _inspect_raw_export(raw_bytes: bytes, filename: str) -> RawFileAudit:
                 raw_suppressed[source_id] = reason
         return RawFileAudit(
             non_wechat_indices=frozenset(non_wechat_indices),
-            mixed_jsonl=False,
-            non_wechat_pairs=frozenset(),
             non_text_indices=frozenset(non_text_indices),
-            non_text_pairs=frozenset(),
             raw_suppressed=raw_suppressed,
         )
 
@@ -938,7 +964,6 @@ def _inspect_raw_export(raw_bytes: bytes, filename: str) -> RawFileAudit:
         text = chat._decode_chat_bytes(raw_bytes)
         parsed_lines: list[tuple[int, dict[str, Any]]] = []
         header_meta: dict[str, Any] | None = None
-        has_generic_or_delta = False
         for idx, line in enumerate(text.splitlines(), 1):
             stripped = line.strip()
             if not stripped:
@@ -949,10 +974,7 @@ def _inspect_raw_export(raw_bytes: bytes, filename: str) -> RawFileAudit:
             parsed_lines.append((idx, obj))
             if obj.get("_type") == "header" and isinstance(obj.get("meta"), dict):
                 header_meta = obj["meta"]
-            elif obj.get("_type") not in {"header", "member", "message"}:
-                has_generic_or_delta = True
 
-        mixed_jsonl = bool(header_meta is not None and has_generic_or_delta)
         header_is_wechat = bool(
             header_meta is not None
             and str(header_meta.get("platform") or "").strip().casefold() == "wechat"
@@ -969,14 +991,21 @@ def _inspect_raw_export(raw_bytes: bytes, filename: str) -> RawFileAudit:
             else stem
         )
 
+        message_index = 0
         for idx, obj in parsed_lines:
             otype = obj.get("_type")
             if otype in {"header", "member"}:
                 continue
             if otype == "message" and header_meta is not None:
-                if not header_is_wechat:
+                # Standard records count messages only. A per-row platform
+                # conflict cannot inherit the enclosing room's platform.
+                message_index += 1
+                if not header_is_wechat or _different_platform(obj):
+                    non_wechat_indices.add(message_index)
                     continue
                 mtype = obj.get("type")
+                if mtype is not None and str(mtype).strip().casefold() not in _PLAIN_MSG_TYPES:
+                    non_text_indices.add(message_index)
                 pid = str(
                     obj.get("serverId") or obj.get("msgSvrId") or obj.get("platformMessageId") or obj.get("id") or ""
                 ).strip()
@@ -995,17 +1024,13 @@ def _inspect_raw_export(raw_bytes: bytes, filename: str) -> RawFileAudit:
 
             schema = obj.get("schema")
             if schema == "chat-archive-delta/v1":
-                pl = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
-                lid = str(pl.get("local_id") or f"wa_{idx}")
                 non_wechat_indices.add(idx)
-                non_wechat_pairs.add((idx, lid))
                 continue
             if schema == "wechat-archive-delta/v1":
                 if obj.get("op") != "upsert" or not isinstance(obj.get("payload"), dict):
                     continue
                 pl = obj["payload"]
                 ltype = int(pl.get("local_type") or 1) & 0xFFFFFFFF
-                lid = str(pl.get("local_id") or f"wa_{idx}")
                 sess_u = str(pl.get("session_username") or stem).strip()
                 pid = str(pl.get("server_id") or obj.get("uid") or "").strip()
                 raw_mc = pl.get("message_content")
@@ -1018,7 +1043,6 @@ def _inspect_raw_export(raw_bytes: bytes, filename: str) -> RawFileAudit:
                 is_non_text = ltype != 1 or bad_enc
                 if is_non_text:
                     non_text_indices.add(idx)
-                    non_text_pairs.add((idx, lid))
                 reason = _classify_raw_suppression("", mc_text, explicit_non_text=is_non_text)
                 if reason and (source_id := _raw_source_id(sess_u, pid)):
                     raw_suppressed[source_id] = reason
@@ -1026,16 +1050,13 @@ def _inspect_raw_export(raw_bytes: bytes, filename: str) -> RawFileAudit:
 
             # Generic JSONL record
             plat = str(obj.get("platform") or "").strip().casefold()
-            lid = str(obj.get("localId") or obj.get("local_id") or f"line_{idx}")
             if plat != "wechat":
                 non_wechat_indices.add(idx)
-                non_wechat_pairs.add((idx, lid))
                 continue
             raw_type = str(obj.get("type") or obj.get("msgType") or "").strip().casefold()
             is_non_text = bool(raw_type and raw_type not in _PLAIN_MSG_TYPES)
             if is_non_text:
                 non_text_indices.add(idx)
-                non_text_pairs.add((idx, lid))
             pid = str(
                 obj.get("serverId")
                 or obj.get("server_id")
@@ -1052,10 +1073,7 @@ def _inspect_raw_export(raw_bytes: bytes, filename: str) -> RawFileAudit:
 
         return RawFileAudit(
             non_wechat_indices=frozenset(non_wechat_indices),
-            mixed_jsonl=mixed_jsonl,
-            non_wechat_pairs=frozenset(non_wechat_pairs),
             non_text_indices=frozenset(non_text_indices),
-            non_text_pairs=frozenset(non_text_pairs),
             raw_suppressed=raw_suppressed,
         )
 
@@ -1081,6 +1099,9 @@ def _inspect_raw_export(raw_bytes: bytes, filename: str) -> RawFileAudit:
                 if reason and (source_id := _raw_source_id(sid, pid)):
                     raw_suppressed[source_id] = reason
         elif isinstance(payload, dict) and isinstance(payload.get("messages"), list):
+            for idx, msg in enumerate(payload["messages"], 1):
+                if isinstance(msg, dict) and (_different_platform(msg) or _different_platform(payload)):
+                    non_wechat_indices.add(idx)
             if isinstance(payload.get("chatlab"), dict) or (
                 isinstance(payload.get("meta"), dict) and isinstance(payload.get("members"), list)
             ):
@@ -1089,10 +1110,12 @@ def _inspect_raw_export(raw_bytes: bytes, filename: str) -> RawFileAudit:
                     sid = str(
                         meta.get("groupId") or meta.get("sessionId") or meta.get("id") or meta.get("name") or stem
                     ).strip()
-                    for msg in payload["messages"]:
-                        if not isinstance(msg, dict):
+                    for idx, msg in enumerate(payload["messages"], 1):
+                        if not isinstance(msg, dict) or idx in non_wechat_indices:
                             continue
                         mtype = msg.get("type")
+                        if mtype is not None and str(mtype).strip().casefold() not in _PLAIN_MSG_TYPES:
+                            non_text_indices.add(idx)
                         pid = str(
                             msg.get("serverId")
                             or msg.get("msgSvrId")
@@ -1154,12 +1177,81 @@ def _inspect_raw_export(raw_bytes: bytes, filename: str) -> RawFileAudit:
 
     return RawFileAudit(
         non_wechat_indices=frozenset(non_wechat_indices),
-        mixed_jsonl=False,
-        non_wechat_pairs=frozenset(),
         non_text_indices=frozenset(non_text_indices),
-        non_text_pairs=frozenset(),
         raw_suppressed=raw_suppressed,
     )
+
+
+def _split_mixed_jsonl_bytes(raw_bytes: bytes) -> list[bytes]:
+    """Keep one scope per header and one separate stream of self-described rows.
+
+    The Hub parser otherwise applies the last header to all ChatLab messages.
+    A single segment is returned unchanged, preserving its original batch digest.
+    """
+    rooms: list[list[str]] = []
+    other: list[str] = []
+    for line in chat._decode_chat_bytes(raw_bytes).splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        obj = json.loads(stripped)
+        if not isinstance(obj, dict):
+            raise TypeError("Expected a chat object on every JSONL line")
+        kind = obj.get("_type")
+        if kind == "header":
+            if not isinstance(obj.get("meta"), dict):
+                raise ValueError("Invalid chat header")
+            rooms.append([stripped])
+        elif rooms and kind in ("message", "member"):
+            rooms[-1].append(stripped)
+        else:
+            other.append(stripped)
+    if not rooms or (len(rooms) == 1 and not other):
+        return [raw_bytes]
+    if other:
+        rooms.append(other)
+    return [("\n".join(group) + "\n").encode() for group in rooms]
+
+
+def _parse_single_export_segments(
+    raw_bytes: bytes,
+    filename: str,
+    parser_allowlist: dict[str, Any],
+    *,
+    file_path: Path | None = None,
+) -> list[tuple[list[Any], RawFileAudit]]:
+    if Path(filename).suffix.casefold() == ".jsonl":
+        chunks = _split_mixed_jsonl_bytes(raw_bytes)
+        if len(chunks) > 1:
+            out: list[tuple[list[Any], RawFileAudit]] = []
+            for chunk in chunks:
+                audit = _inspect_raw_export(chunk, filename)
+                events = chat._parse_chat_bytes(
+                    chunk,
+                    filename=filename,
+                    allowlist=parser_allowlist,
+                    require_complete=True,
+                    manual_import=True,
+                )
+                out.append((events, audit))
+            return out
+    audit = _inspect_raw_export(raw_bytes, filename)
+    if file_path is not None:
+        events = chat.parse_chat_export_file(
+            file_path,
+            allowlist=parser_allowlist,
+            require_complete=True,
+            manual_import=True,
+        )
+    else:
+        events = chat._parse_chat_bytes(
+            raw_bytes,
+            filename=filename,
+            allowlist=parser_allowlist,
+            require_complete=True,
+            manual_import=True,
+        )
+    return [(events, audit)]
 
 
 def _parse_file_segments(
@@ -1174,14 +1266,12 @@ def _parse_file_segments(
     never collide.
     """
     if item.path.suffix.casefold() != ".zip":
-        audit = _inspect_raw_export(raw_bytes, item.path.name)
-        events = chat.parse_chat_export_file(
-            item.path,
-            allowlist=parser_allowlist,
-            require_complete=True,
-            manual_import=True,
+        return _parse_single_export_segments(
+            raw_bytes,
+            item.path.name,
+            parser_allowlist,
+            file_path=item.path,
         )
-        return [(events, audit)]
 
     segments: list[tuple[list[Any], RawFileAudit]] = []
     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
@@ -1214,15 +1304,7 @@ def _parse_file_segments(
             if member_bytes is None:
                 raise ValueError("Unavailable chat archive member")
             total_decompressed += len(member_bytes)
-            audit = _inspect_raw_export(member_bytes, base)
-            events = chat._parse_chat_bytes(
-                member_bytes,
-                filename=base,
-                allowlist=parser_allowlist,
-                require_complete=True,
-                manual_import=True,
-            )
-            segments.append((events, audit))
+            segments.extend(_parse_single_export_segments(member_bytes, base, parser_allowlist))
     return segments
 
 
@@ -1239,18 +1321,12 @@ def _is_explicit_wechat(event: Any, audit: RawFileAudit) -> bool:
     ):
         return False
     rec_idx = ctx.get("record_index")
-    local_id = str(ctx.get("local_id") or "")
-    if audit.mixed_jsonl:
-        return not (isinstance(rec_idx, int) and local_id and (rec_idx, local_id) in audit.non_wechat_pairs)
     return not (isinstance(rec_idx, int) and rec_idx in audit.non_wechat_indices)
 
 
 def _is_raw_non_text(event: Any, audit: RawFileAudit) -> bool:
     ctx = event.context if isinstance(event.context, dict) else {}
     rec_idx = ctx.get("record_index")
-    local_id = str(ctx.get("local_id") or "")
-    if audit.mixed_jsonl:
-        return bool(isinstance(rec_idx, int) and local_id and (rec_idx, local_id) in audit.non_text_pairs)
     return isinstance(rec_idx, int) and rec_idx in audit.non_text_indices
 
 
@@ -1266,7 +1342,7 @@ def _contains_credentials(*fields: str) -> bool:
     if not parts:
         return False
     combined = "\n".join(parts)
-    if detect_secrets(combined) or source.CREDENTIAL.search(combined) or _EXTRA_CREDENTIAL_RE.search(combined):
+    if detect_secrets(combined) or source.CREDENTIAL.search(combined) or any(source.credential_value(t) for t in parts):
         return True
     if any(pat.search(combined) for _, pat in _CREDENTIAL_OUTBOUND_PATTERNS):
         return True
@@ -1361,15 +1437,27 @@ def _session_targets(
             if route and route[-1] in session_ids:
                 session_ids.add(k)
 
+    # Preserve both canonical and legacy display names for this session (and its
+    # aliased hops) in restriction targets so renaming a session in canonical config
+    # cannot bypass a legacy display-name exclusion or redaction rule.
+    mapped_names: set[str] = set()
+    for name_map in (policy.display_names, policy.legacy_display_names):
+        for k in tuple(all_hops | session_ids):
+            mapped = name_map.get(k)
+            if mapped:
+                mapped_names.add(mapped)
+    all_hops.update(mapped_names)
+
     # Include unaliased ambient IDs in restriction targets so title-based ambient
     # exclusions still apply, while never inheriting exclusions from another wxid
     # that owns that ambient alias.
-    for amb in (
-        source.sid(disp),
-        source.legacy_sid(raw_name),
-        source.sid(final_name),
-        source.legacy_sid(final_name),
-    ):
+    ambient_candidates: set[str] = set()
+    for label in ({disp, raw_name, final_name} | mapped_names):
+        if not label:
+            continue
+        ambient_candidates.add(source.sid(label))
+        ambient_candidates.add(source.legacy_sid(label))
+    for amb in ambient_candidates:
         if not amb:
             continue
         bound = _alias_target_for(amb, policy)
@@ -1378,6 +1466,9 @@ def _session_targets(
 
     restriction_set = {rk for item in all_hops for rk in source.restriction_keys(item)}
     return True, session_ids, restriction_set, final_name
+
+
+_GENERIC_ACTORS = frozenset({"", "peer", "unknown"})
 
 
 class ArchiveHistory:
@@ -1389,6 +1480,8 @@ class ArchiveHistory:
         self.by_session: dict[str, list[ExistingRow]] = defaultdict(list)
         self.by_folded_name: dict[str, list[ExistingRow]] = defaultdict(list)
         self.non_ambient_names: dict[str, set[str]] = defaultdict(set)
+        self.known_groups: set[str] = set()
+        self.session_peer_actors: dict[str, set[str]] = defaultdict(set)
         self.recalled_targets: set[tuple[str, str]] = set()
         self.recalled_source_ids: set[str] = set()
         self.deleted_source_ids: set[str] = set()
@@ -1461,6 +1554,7 @@ class ArchiveHistory:
                 self.redacted_source_ids.add(r["source_id"])
             self._add_existing(
                 ExistingRow(
+                    event_id=str(r["id"] or ""),
                     at=int(r["t_start"]),
                     session_id=str(r["session"] or ""),
                     session_name=str(r["name"] or ""),
@@ -1516,6 +1610,7 @@ class ArchiveHistory:
                     self.redacted_source_ids.add(sid_val)
                 self._add_existing(
                     ExistingRow(
+                        event_id=str(eid or ""),
                         at=int(entry["t_start"]),
                         session_id=str(ctx.get("session_id") or ""),
                         session_name=str(ctx.get("session_name") or ""),
@@ -1540,16 +1635,41 @@ class ArchiveHistory:
             canon = plan.canonical(item.session_id, self.policy.canonical_aliases)
             if canon and canon != item.session_id:
                 self.by_session[canon].append(item)
+            if item.is_group:
+                self.known_groups.add(item.session_id)
+                if canon:
+                    self.known_groups.add(canon)
+            if not item.self_sent and not item.deleted and item.actor not in _GENERIC_ACTORS:
+                ak = source.restriction_key(item.actor)
+                rk = source.restriction_key(item.session_name)
+                if ak and ak != rk:
+                    self.session_peer_actors[canon or item.session_id].add(ak)
         if item.session_name:
             fk = source.restriction_key(item.session_name)
             if fk:
                 self.by_folded_name[fk].append(item)
 
-    def register_batch_session(self, session_id: str, session_name: str) -> None:
+    def register_batch_session(
+        self,
+        session_id: str,
+        session_name: str,
+        *,
+        actor: str = "",
+        self_sent: bool = False,
+        is_group: bool = False,
+    ) -> None:
+        canon = plan.canonical(session_id, self.policy.canonical_aliases) if session_id else ""
         if session_id and session_name and not session_id.startswith("wx_amb_"):
-            self.non_ambient_names[source.key(session_name)].add(
-                plan.canonical(session_id, self.policy.canonical_aliases)
-            )
+            self.non_ambient_names[source.key(session_name)].add(canon)
+        if session_id:
+            if is_group:
+                self.known_groups.add(session_id)
+                if canon:
+                    self.known_groups.add(canon)
+            if not self_sent and actor not in _GENERIC_ACTORS:
+                ak = source.restriction_key(actor)
+                if ak:
+                    self.session_peer_actors[canon or session_id].add(ak)
 
     def _ambient_name_unambiguous(self, session_id: str, session_name: str) -> bool:
         known = self.non_ambient_names.get(source.key(session_name))
@@ -1558,41 +1678,88 @@ class ArchiveHistory:
         canon = plan.canonical(session_id, self.policy.canonical_aliases)
         return known == {canon}
 
-    def classify(
+    def _session_is_group(self, cand: Candidate, row: ExistingRow, session_ids: set[str]) -> bool:
+        if cand.is_group or row.is_group:
+            return True
+        peer_actors: set[str] = set()
+        for sid_val in session_ids:
+            canon = plan.canonical(sid_val, self.policy.canonical_aliases)
+            if sid_val in self.known_groups or canon in self.known_groups:
+                return True
+            peer_actors.update(self.session_peer_actors.get(sid_val, ()))
+            if canon:
+                peer_actors.update(self.session_peer_actors.get(canon, ()))
+        return len(peer_actors) > 1
+
+    def _cross_channel_actor_matches(self, cand: Candidate, row: ExistingRow, session_ids: set[str]) -> bool:
+        if cand.self_sent:
+            return True
+        row_actor_key = source.restriction_key(row.actor)
+        cand_actor_key = source.restriction_key(cand.actor)
+        cand_room_key = source.restriction_key(cand.session_name)
+        row_room_key = source.restriction_key(row.session_name)
+        row_generic = row.actor in _GENERIC_ACTORS
+        cand_generic = cand.actor in _GENERIC_ACTORS
+        if self._session_is_group(cand, row, session_ids):
+            return (
+                not row_generic
+                and not cand_generic
+                and bool(row_actor_key)
+                and row_actor_key not in {cand_room_key, row_room_key}
+                and row_actor_key == cand_actor_key
+            )
+        if row_generic:
+            return (
+                row.kind == "visible_message"
+                and row.actor == "peer"
+                and not cand_generic
+                and bool(cand_actor_key)
+                and cand_actor_key in {cand_room_key, row_room_key}
+            )
+        if cand_generic:
+            return False
+        return bool(row_actor_key) and row_actor_key == cand_actor_key
+
+    def evaluate(
         self,
         db: sqlite3.Connection,
         cand: Candidate,
         session_ids: set[str],
         batch_recalled_ids: set[str],
         batch_recalled_targets: set[tuple[str, str]],
-    ) -> str:
+    ) -> tuple[str | None, list[tuple[int, str]]]:
+        """Return `(hard_verdict, compatible_cross_channel_matches)`.
+
+        When `hard_verdict` is None, `compatible_cross_channel_matches` holds
+        `(delta_ms, real_event_key)` pairs eligible for 1-to-1 cross-channel binding.
+        """
         # 1. Explicit recall targeting this message (from Hub or this batch).
         if cand.source_id in batch_recalled_ids or cand.source_id in self.recalled_source_ids:
-            return "recalled"
+            return "recalled", []
         if cand.platform_id:
             for sid_val in session_ids:
                 if (sid_val, cand.platform_id) in batch_recalled_targets or (
                     sid_val,
                     cand.platform_id,
                 ) in self.recalled_targets:
-                    return "recalled"
+                    return "recalled", []
 
         # 2. Exact source_id match in tombstones, replay guards, redactions, or active rows.
         if cand.source_id in self.deleted_source_ids or replay_guards.deleted_native(
             db, "wechat", CONNECTOR, cand.source_id
         ):
-            return "withdrawn"
+            return "withdrawn", []
         if cand.source_id in self.redacted_source_ids:
-            return "redacted"
+            return "redacted", []
         existing_same_id = self.by_source_id.get(cand.source_id, [])
         if existing_same_id:
             for row in existing_same_id:
                 if row.deleted:
-                    return "withdrawn"
+                    return "withdrawn", []
                 if row.redacted:
-                    return "redacted"
+                    return "redacted", []
                 if row.recalled:
-                    return "recalled"
+                    return "recalled", []
             for row in existing_same_id:
                 if (
                     row.connector == CONNECTOR
@@ -1602,8 +1769,8 @@ class ArchiveHistory:
                     and row.actor == cand.actor
                     and row.text == cand.normalized_text
                 ):
-                    return "existing"
-            return "conflict"
+                    return "existing", []
+            return "conflict", []
 
         # 3. Cross-channel evidence (restrictions, withdrawals, recalls, and proven exact duplicates).
         ambient_sids: set[str] = set()
@@ -1619,7 +1786,7 @@ class ArchiveHistory:
         gap_sessions = set(session_ids) | (ambient_sids if ambient_unambiguous else set())
         for gs in gap_sessions:
             if any(abs(at - cand.t_start) <= CROSS_CHANNEL_WINDOW_MS for at, _ in replay_guards.gaps(db, gs)):
-                return "withdrawn"
+                return "withdrawn", []
 
         linked_rows: list[ExistingRow] = []
         seen_ids: set[int] = set()
@@ -1635,7 +1802,7 @@ class ArchiveHistory:
                     seen_ids.add(id(row))
                     linked_rows.append(row)
 
-        matched_active_cross_channel = False
+        best_by_event: dict[str, int] = {}
         for row in linked_rows:
             delta = abs(row.at - cand.t_start)
             if delta > CROSS_CHANNEL_WINDOW_MS:
@@ -1643,8 +1810,15 @@ class ArchiveHistory:
             if row.self_sent != cand.self_sent:
                 continue
 
-            row_bound = _alias_target_for(row.session_id, self.policy) if row.session_id.startswith("wx_amb_") else set()
-            row_owned_elsewhere = bool(row_bound and not row_bound.issubset(session_ids))
+            if row.session_id.startswith("wx_amb_"):
+                row_bound = _alias_target_for(row.session_id, self.policy)
+                row_owned_elsewhere = bool(row_bound and not (row_bound & session_ids))
+            elif row.session_id and not cand.session_id.startswith("wx_amb_"):
+                row_targets = {row.session_id} | _alias_target_for(row.session_id, self.policy)
+                row_owned_elsewhere = not bool(row_targets & session_ids)
+            else:
+                row_owned_elsewhere = False
+
             is_direct_session = row.session_id in session_ids or (
                 row.session_id in ambient_sids and ambient_unambiguous and not row_owned_elsewhere
             )
@@ -1657,47 +1831,29 @@ class ArchiveHistory:
             )
             session_proven = is_direct_session or is_folded_ambient
 
-            # Restrictions (deleted / redacted / recalled) fail closed across proven or exact-text matches.
+            # Restrictions (deleted / redacted / recalled) fail closed across proven or exact-text matches,
+            # while never letting a distinct real wxid session block another solely on display name.
             if row.redacted and not row_owned_elsewhere and (session_proven or row.text == cand.normalized_text):
-                return "redacted"
+                return "redacted", []
             if row.text != cand.normalized_text:
                 continue
             if row.recalled and session_proven:
-                return "recalled"
+                return "recalled", []
             if row.deleted and session_proven:
-                return "withdrawn"
+                return "withdrawn", []
 
             # Proven exact active cross-channel match (visible_message / notification_message).
             if not session_proven or row.kind not in {"visible_message", "notification_message"}:
                 continue
-            if not cand.self_sent:
-                row_actor_key = source.restriction_key(row.actor)
-                cand_actor_key = source.restriction_key(cand.actor)
-                cand_room_key = source.restriction_key(cand.session_name)
-                row_room_key = source.restriction_key(row.session_name)
-                generic_actors = {"", "peer", "unknown"}
-                if cand.is_group or row.is_group:
-                    if (
-                        row.actor in generic_actors
-                        or row_actor_key in {cand_room_key, row_room_key}
-                        or row_actor_key != cand_actor_key
-                    ):
-                        continue
-                elif (
-                    row.actor not in generic_actors
-                    and cand.actor not in generic_actors
-                    and row_actor_key != cand_actor_key
-                    and row_actor_key not in {cand_room_key, row_room_key}
-                    and cand_actor_key not in {cand_room_key, row_room_key}
-                ):
-                    # Two concrete distinct senders that are neither the room title
-                    # nor each other cannot prove an exact cross-channel duplicate.
-                    continue
-            matched_active_cross_channel = True
+            if not self._cross_channel_actor_matches(cand, row, session_ids):
+                continue
+            event_key = row.event_id or f"{row.connector}\x00{row.source_id}"
+            prev_delta = best_by_event.get(event_key)
+            if prev_delta is None or delta < prev_delta:
+                best_by_event[event_key] = delta
 
-        if matched_active_cross_channel:
-            return "cross_channel_existing"
-        return "eligible"
+        matches = sorted((delta, key) for key, delta in best_by_event.items())
+        return None, matches
 
 
 def _build_local_event(raw_ev: Any, session_name: str, device_id: str, *, is_group: bool) -> dict[str, Any]:
@@ -2023,16 +2179,47 @@ def _prospect(
     history = ArchiveHistory(root, db, policy, timestamps)
     for cand, _ in staged:
         if cand.source_id not in conflicting_ids and cand.source_id not in batch_suppressed_source_ids:
-            history.register_batch_session(cand.session_id, cand.session_name)
+            history.register_batch_session(
+                cand.session_id,
+                cand.session_name,
+                actor=cand.actor,
+                self_sent=cand.self_sent,
+                is_group=cand.is_group,
+            )
 
-    eligible: list[Candidate] = []
-    for cand, session_ids in staged:
+    verdicts: dict[int, str] = {}
+    cc_pairs: list[tuple[int, int, str, str, int]] = []
+    for idx, (cand, session_ids) in enumerate(staged):
         if cand.source_id in conflicting_ids or cand.source_id in batch_suppressed_source_ids:
             counts["conflict"] += seen_counts[cand.source_id]
             continue
         if seen_counts[cand.source_id] > 1:
             counts["duplicate_in_batch"] += seen_counts[cand.source_id] - 1
-        verdict = history.classify(db, cand, session_ids, batch_recalled_ids, batch_recalled_targets)
+        hard_verdict, matches = history.evaluate(
+            db, cand, session_ids, batch_recalled_ids, batch_recalled_targets
+        )
+        if hard_verdict is not None:
+            verdicts[idx] = hard_verdict
+        else:
+            for delta, event_key in matches:
+                cc_pairs.append((delta, cand.t_start, cand.source_id, event_key, idx))
+
+    # Bound one real Hub event to at most one exported occurrence (closest timestamp first).
+    cc_pairs.sort()
+    matched_cands: set[int] = set()
+    consumed_events: set[str] = set()
+    for _, _, _, event_key, idx in cc_pairs:
+        if idx in matched_cands or event_key in consumed_events:
+            continue
+        matched_cands.add(idx)
+        consumed_events.add(event_key)
+        verdicts[idx] = "cross_channel_existing"
+
+    eligible: list[Candidate] = []
+    for idx, (cand, _) in enumerate(staged):
+        if cand.source_id in conflicting_ids or cand.source_id in batch_suppressed_source_ids:
+            continue
+        verdict = verdicts.get(idx, "eligible")
         counts[verdict] += 1
         if verdict == "eligible":
             eligible.append(cand)
@@ -2191,29 +2378,6 @@ def preview(data_dir: Path | str) -> dict[str, Any]:
     return summary
 
 
-def _quarantine_uncommitted_l0(store: HubStore, event_id: str, t_start: int) -> bool:
-    """Tombstone an uncommitted L0 append so cold rebuild never resurrects a failed write.
-
-    Returns True when confirmed safe (either never appended to L0, already committed in
-    SQLite, or durably tombstoned in L0); returns False if L0 state could not be secured.
-    """
-    try:
-        with store._tx(False) as db:
-            if db.execute("SELECT 1 FROM raw_events WHERE id=? AND deleted=0 LIMIT 1", (event_id,)).fetchone():
-                return True
-        stamp = plan.day(t_start)
-        bucket = store.raw_log.root / stamp[:4] / stamp[4:6] / stamp[6:] / "wechat.jsonl"
-        if not os.path.lexists(bucket):
-            return True
-        source.local_file(bucket)
-        found_in_l0 = any(entry.get("id") == event_id for entry in store.raw_log._records(bucket))
-        if found_in_l0:
-            store.raw_log.record_tombstone(event_id, now_ms())
-        return True
-    except (ValueError, OSError, TypeError, sqlite3.Error):
-        return False
-
-
 def apply(data_dir: Path | str, *, plan_id: str | None = None) -> dict[str, Any]:
     """Import eligible ordinary WeChat text strictly as local_only + locked + device_bound."""
     root = _check_safe_root(data_dir)
@@ -2263,75 +2427,71 @@ def apply(data_dir: Path | str, *, plan_id: str | None = None) -> dict[str, Any]
         raise LocalArchiveError("invalid_receipt", "Cannot write protected undo receipt.") from None
 
     inserted: set[str] = set()
-    l0_unquarantined = False
+    # The Hub may already have flushed a fully validated event if a physical
+    # commit fails. Keep that batch's private receipt for L0 recovery and undo.
+    validated = False
     try:
-        with closing(HubStore(root)) as store:
+        with closing(restore.SupplementStore(root, kind="message", connector=CONNECTOR, mode=MODE)) as store:
             for cand in eligible:
                 _verify_same_state(root, db_identity, policy, scan)
                 event_id = new_ulid("ev_")
-                event_attempted = False
-                committed = False
-                try:
-                    with store.batch_write():
-                        _verify_same_state(root, db_identity, policy, scan)
-                        db = store._batch.conn
-                        if db_snap != _db_snapshot(root, db, inserted):
-                            raise LocalArchiveError("state_changed", "Hub history changed concurrently.")
-                        if db.execute(
-                            "SELECT 1 FROM raw_events WHERE source='wechat' AND source_id=? LIMIT 1",
-                            (cand.source_id,),
-                        ).fetchone():
-                            raise LocalArchiveError("conflict", "Concurrent record with matching identifier.")
-                        if replay_guards.deleted_native(db, "wechat", CONNECTOR, cand.source_id):
-                            raise LocalArchiveError("state_changed", "Record was withdrawn concurrently.")
-                        payload = {
-                            **cand.event,
-                            "id": event_id,
-                            "provenance": {
-                                **cand.event["provenance"],
-                                "extra": {
-                                    **cand.event["provenance"]["extra"],
-                                    PROOF_KEY: restore._tag(token, cand.event),
-                                },
+                with store.batch_write():
+                    _verify_same_state(root, db_identity, policy, scan)
+                    db = store._batch.conn
+                    if db_snap != _db_snapshot(root, db, inserted):
+                        raise LocalArchiveError("state_changed", "Hub history changed concurrently.")
+                    if db.execute(
+                        "SELECT 1 FROM raw_events WHERE source='wechat' AND source_id=? LIMIT 1",
+                        (cand.source_id,),
+                    ).fetchone():
+                        raise LocalArchiveError("conflict", "Concurrent record with matching identifier.")
+                    if replay_guards.deleted_native(db, "wechat", CONNECTOR, cand.source_id):
+                        raise LocalArchiveError("state_changed", "Record was withdrawn concurrently.")
+                    payload = {
+                        **cand.event,
+                        "id": event_id,
+                        "provenance": {
+                            **cand.event["provenance"],
+                            "extra": {
+                                **cand.event["provenance"]["extra"],
+                                PROOF_KEY: restore._tag(token, cand.event),
                             },
-                            "privacy": {
-                                "tier": "local_only",
-                                "device_bound": True,
-                                "locked": True,
-                                "pii_tags": ["unlisted_im_chat"],
-                            },
-                        }
-                        event_attempted = True
-                        result = store.ingest_event(payload)
-                        if (
-                            result.get("status") != "created"
-                            or (result.get("event") or {}).get("id") != event_id
-                        ):
-                            raise LocalArchiveError("conflict", "Unexpected non-create ingest receipt.")
-                        stored_privacy = (result.get("event") or {}).get("privacy") or {}
-                        if (
-                            stored_privacy.get("tier") != "local_only"
-                            or stored_privacy.get("locked") is not True
-                            or stored_privacy.get("device_bound") is not True
-                        ):
-                            raise LocalArchiveError("state_changed", "Privacy invariant check failed.")
-                    committed = True
-                except BaseException:
-                    if event_attempted and not committed and not _quarantine_uncommitted_l0(
-                        store, event_id, cand.t_start
+                        },
+                        "privacy": {
+                            "tier": "local_only",
+                            "device_bound": True,
+                            "locked": True,
+                            "pii_tags": ["unlisted_im_chat"],
+                        },
+                    }
+                    result = store.ingest_event(payload)
+                    if (
+                        result.get("status") != "created"
+                        or (result.get("event") or {}).get("id") != event_id
                     ):
-                        l0_unquarantined = True
-                    raise
+                        raise LocalArchiveError("conflict", "Unexpected non-create ingest receipt.")
+                    stored_privacy = (result.get("event") or {}).get("privacy") or {}
+                    if (
+                        stored_privacy.get("tier") != "local_only"
+                        or stored_privacy.get("locked") is not True
+                        or stored_privacy.get("device_bound") is not True
+                    ):
+                        raise LocalArchiveError("state_changed", "Privacy invariant check failed.")
+                    if len(store._batch.deferred_archives) != 1:
+                        raise LocalArchiveError("conflict", "Unexpected number of pending records.")
+                    # Each message is its own transaction. A changed setting or
+                    # source between messages stops the next one at its entry.
+                    validated = True
                 inserted.add(cand.source_id)
     except LocalArchiveError:
-        if not inserted and not l0_unquarantined:
+        if not validated:
             try:
                 os.unlink(receipt_path)
             except OSError:
                 pass
         raise
     except (ValueError, OSError, TypeError, sqlite3.Error):
-        if not inserted and not l0_unquarantined:
+        if not validated:
             try:
                 os.unlink(receipt_path)
             except OSError:

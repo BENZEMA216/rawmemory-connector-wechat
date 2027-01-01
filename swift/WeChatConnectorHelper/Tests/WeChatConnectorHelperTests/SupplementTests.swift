@@ -373,6 +373,24 @@ final class SupplementTests: XCTestCase {
         XCTAssertEqual(busySnap["catchup_runs"] as? Int, 1)
         XCTAssertEqual(busySnap["catchup_status"] as? String, "busy")
         XCTAssertNil(busySnap["catchup_failed"])
+
+        // Stopping a live child on screen lock is an expected cancellation.
+        try fm.removeItem(at: marker)
+        try setStub("touch \"\(marker.path)\"\nexec /bin/sleep 4\n")
+        let pausedHealth = DaemonHealthTracker(healthURL: nil)
+        let interrupted = CatchupDriver(layout: layout, sessionAvailable: { true })
+        interrupted.refresh(root: hub, health: pausedHealth)
+        let until = Date().addingTimeInterval(5)
+        while !fm.fileExists(atPath: marker.path) && Date() < until { Thread.sleep(forTimeInterval: 0.02) }
+        XCTAssertTrue(fm.fileExists(atPath: marker.path))
+        interrupted.suspend()
+        while pausedHealth.snapshot().toJSONObject()["catchup_runs"] == nil && Date() < until {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        let stopped = pausedHealth.snapshot().toJSONObject()
+        XCTAssertEqual(stopped["catchup_runs"] as? Int, 1)
+        XCTAssertEqual(stopped["catchup_status"] as? String, "paused")
+        XCTAssertNil(stopped["catchup_failed"])
     }
 
     func testInactiveRowsNeverUseActiveRoomPermissionsOrResolveAmbiguousNames() throws {

@@ -20,6 +20,45 @@ def row(title="样例社团", body="会议材料准备齐全了", **kwargs):
 
 
 class SidebarTests(unittest.TestCase):
+    def test_check_draft_before_splitting_at_a_colon(self):
+        for note in ("草稿：尚未发送正文", "draft: unsent note", "草稿] 成员：草稿内容",
+                     "草稿】成员：未发送", "[2条] 草稿: 新的未发消息", "DRAFT] person: unsent",
+                     "成员: 草稿：尚未发送", "草\u200b稿：仅供编辑"):
+            self.assertEqual(self.send(row(body=note))["created"], 0, note)
+        self.assertEqual(self.query(), [])
+        self.assertEqual(self.send(row(body="小李：草稿已经修改完了"))["created"], 1)
+
+    def test_summary_ellipsis_variants_need_complete_body_evidence(self):
+        tails = ["...", "…", "⋯", "···", "•••", ". . ."]
+        stem = "成员：会议材料准备齐全"
+        self.assertEqual(self.send(row(body=stem + tails[0]))["created"], 1)
+        for tail in tails:
+            self.assertEqual(self.send(row(body=stem + tail))["created"], 0)
+        self.message(content={"text": "会议材料准备齐全后请补···"})
+        self.assertEqual(side.coverage(self.root)["matched"], 0)
+        self.message(kind="message", content={"text": "会议材料准备齐全后请补上附件"})
+        self.assertEqual(side.coverage(self.root)["matched"], 1)
+        for tail in tails:
+            self.assertEqual(self.send(row(body="成员：会议材料准备齐全后请" + tail))["created"], 0)
+
+    def test_colon_in_direct_message_is_not_proof_of_sender(self):
+        self.assertEqual(self.send(row(body="会议议程：需要考虑到场的人数…"))["created"], 1)
+        self.message(kind="message", actor="测试成员", content={"text": "会议议程：需要考虑到场的人数和位置"})
+        self.assertEqual(side.coverage(self.root)["matched"], 1)
+
+    def test_group_sender_conflicts_and_plain_outgoing_echoes(self):
+        group = {"session_id": source.sid("样例社团"), "session_name": "样例社团", "is_group": True}
+        self.message(kind="message", actor="甲方", content={"text": "知道了"}, context=group)
+        self.message(kind="visible_message", actor="self", content={"text": "明天见"},
+                     context={**group, "bubble_side": "self"})
+        self.assertEqual(self.send(row(body="甲方：知道了"))["created"], 0)
+        self.assertEqual(self.send(row(body="明天见"))["created"], 0)
+        for phrase in ("乙方：知道了", "乙方：明天见"):
+            self.assertEqual(self.send(row(body=phrase))["created"], 1)
+        self.assertEqual(side.coverage(self.root)["matched"], 0)
+        self.message(actor="乙方", content={"text": "明天见"}, context=group)
+        self.assertEqual(side.coverage(self.root)["matched"], 1)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

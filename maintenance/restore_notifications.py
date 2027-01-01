@@ -47,6 +47,33 @@ def _device():
     return hostname_device_id()
 
 
+class SupplementStore(HubStore):
+    """Defer local supplement appends until the caller validates the entire transaction.
+
+    An interrupted ingest is not a user withdrawal. Don't write an early L0
+    event and then tombstone it: that would also block any legitimate retry.
+    The Hub flushes its batch queue on success and discards it on rollback.
+    """
+
+    def __init__(self, root: Path, *, kind: str, connector: str, mode: str):
+        self._expected = (kind, connector, mode)
+        super().__init__(root)
+
+    def _append_raw_event(self, event):
+        connector = event["provenance"]["connector"]
+        if (event["kind"], connector) != self._expected[:2]:
+            # An unrelated event nested in the transaction keeps its own protocol.
+            return super()._append_raw_event(event)
+        scope = (event["kind"], connector, event["context"].get("capture_mode"))
+        if event["source"] != "wechat" or scope != self._expected or self._batch.conn is None:
+            raise ValueError("Unexpected local supplement")
+        privacy = event["privacy"]
+        if (privacy.get("tier") != "local_only" or privacy.get("locked") is not True
+                or privacy.get("device_bound") is not True):
+            raise ValueError("Changed supplement visibility")
+        self._batch.deferred_archives.append(dict(event))
+
+
 class PartialApplyError(source.GuardError):
     def __init__(
         self,
@@ -190,7 +217,7 @@ def _apply_events(
     inserted = set()
     attempted = False
     try:
-        with closing(HubStore(root)) as store:
+        with closing(SupplementStore(root, kind="notification_message", connector=plan.CONNECTOR, mode=plan.MODE)) as store:
             # One transaction per notice. A late pause or interruption cannot
             # invalidate earlier L0 appends or leave the owner without an undo.
             for item in events:
@@ -208,11 +235,11 @@ def _apply_events(
                     if row:
                         raise source.GuardError("concurrent_change", "Concurrent receipt")
                     item["provenance"]["extra"] = {"owner_notification_repair": _tag(token, item)}
-                    attempted = True
                     result = store.ingest_event(item)
-                    if result["status"] != "created":
+                    if result["status"] != "created" or len(store._batch.deferred_archives) != 1:
                         raise source.GuardError("concurrent_change", "Unexpected receipt")
-                    inserted.add(identifier)
+                    attempted = True
+                inserted.add(identifier)
     except Exception as exc:
         receipt_written = True
         if cleanup_unused_receipt and not attempted:

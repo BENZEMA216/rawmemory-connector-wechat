@@ -115,6 +115,27 @@ CREDENTIAL = re.compile(
     r"|^\s*(?:\d[ \t-]?){4,8}\s*$|https?://[^/\s]+:[^/\s]+@",
     re.IGNORECASE,
 )
+# These labels are common in ordinary technical discussion. Match values,
+# not bare 2FA/MFA references, editor names or a model's numeric token budget.
+_VALUE_LABEL = re.compile(
+    r"(?<![a-z0-9_])(?:2fa|mfa|totp|auth\s+code|security\s+code|access\s+code)(?![a-z0-9_])"
+    r"\s*(?:[:=]|is\b|是|为)\s*\S+"
+    r"|(?<![a-z0-9_])(?!(?:max|prompt|input|output|total)_token\s*[:=]\s*\d{1,9}(?![a-z0-9_./+-]))"
+    r"(?:[a-z0-9_-]+_)?(?:token|secret|api[_-]?key|access[_-]?key|private[_-]?key)(?![a-z0-9_])\s*[:=]\s*\S+"
+    r"|(?:秘钥|授权码)\s*[:=是为]\s*\S+"
+    r"|(?:口令码?|用码|授权码|密码|密钥|秘钥|令牌|(?<![a-z0-9_])(?:pin|mfa|2fa|totp|(?<!error )(?<!zip )code))"
+    r"\s*(?:[:=是为]|is\b)?\s*(?:\d[ \t-]?){4,10}(?!\d)"
+    r"|(?<!\d)(?:\d[ \t-]?){4,10}\s*(?:is\s+(?:your\s+)?|是你的)"
+    r"(?:(?:access|auth|security|login|one[- ]time)\s+)?(?:code|pin|mfa|2fa|totp)\b"
+    r"|^\s*\d{4,10}\s*$",
+    re.IGNORECASE,
+)
+
+
+def credential_value(text: str) -> bool:
+    return bool(_VALUE_LABEL.search(re.sub(r"[ \t]+", " ", text)))
+
+
 RECALL = re.compile(
     r"撤回了?一条消息|撤回了?消息|消息已撤回|recalled a message|message was recalled", re.IGNORECASE
 )
@@ -452,6 +473,12 @@ def blocked(row: Notice, body: str) -> str | None:
         or name.isdigit()
     ):
         return "system"
+    # A draft marker followed by a colon can look like a sender name.
+    # Check the unsplit text as well, after normalizing any unread badge.
+    raw = unicodedata.normalize("NFKC", "".join(c for c in row.body if unicodedata.category(c) != "Cf"))
+    raw = PREFIXES.sub("", raw.strip())
+    if DRAFT.search(raw) or NON_TEXT.search(raw):
+        return "placeholder"
     clean = "".join(c for c in body if unicodedata.category(c) != "Cf").strip()
     clean = unicodedata.normalize("NFKC", clean)
     if (not clean or MASKED.fullmatch(clean) or NON_TEXT.search(clean) or DRAFT.search(clean)
@@ -459,7 +486,7 @@ def blocked(row: Notice, body: str) -> str | None:
         return "placeholder"
     all_text = unicodedata.normalize("NFKC", row.title + "\n" + row.body)
     plain = "".join(c for c in all_text if unicodedata.category(c) != "Cf")
-    if (detect_secrets(plain) or CREDENTIAL.search(plain) or CREDENTIAL.fullmatch(clean)
+    if (detect_secrets(plain) or CREDENTIAL.search(plain) or CREDENTIAL.fullmatch(clean) or credential_value(plain)
             or any(pattern.search(plain) for pattern in CREDENTIAL_PATTERNS)):
         return "protected"
     return None

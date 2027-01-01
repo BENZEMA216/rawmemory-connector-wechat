@@ -34,7 +34,9 @@ CONNECTOR = "wechat-sidebar"
 PREFIX = "wechat:sidebar:"
 MODE = "foreground_sidebar_local"
 MAX_ROWS = 40
-ELLIPSIS = re.compile(r"(\.{2,}|[…⋯]+)\s*$")
+# Mirror SidebarRecognition.hasSummaryTruncationText, including the shapes
+# Vision substitutes for three dots. Never fold a single interior middle dot.
+ELLIPSIS = re.compile(r"(?:\.{2,}|[…⋯]+|·{3,}|•{3,}|(?:\.[ \t]+){2}\.)\s*$")
 RESTRICTED = re.compile(
     r"(?:\[|【)\s*(?:草稿|draft|图片|语音|视频|红包|位置|链接|动画表情|表情|文件|聊天记录|名片|小程序|转账|"
     r"sticker|file|link|video|voice|photo|image|emoji)\s*(?:\]|】)|https?://|www\.|"
@@ -130,11 +132,6 @@ class Preview:
     truncated: bool
     unread: int | None
 
-    @property
-    def tokens(self):
-        title = self.row.body
-        return {source.normalized(ELLIPSIS.sub("", t)) for t in (title, source.split(title)[1])} - {""}
-
     def event(self, now, device):
         context = {
             "session_id": self.session, "session_name": self.name, "platform": "wechat",
@@ -192,6 +189,44 @@ def _parse(data, observed, policy):
     return Preview(notice, end, *target, truncated or bool(ELLIPSIS.search(text)), unread)
 
 
+@dataclass(frozen=True, repr=False)
+class _Summary:
+    whole: str
+    prefix: str
+    rest: str
+    truncated: bool
+
+    @classmethod
+    def parse(cls, raw, truncated):
+        prefix, rest = source.split(raw)
+        return cls(source.normalized(ELLIPSIS.sub("", raw)), source.normalized(prefix),
+                   source.normalized(ELLIPSIS.sub("", rest)), truncated or bool(ELLIPSIS.search(raw)))
+
+    def matches(self, text, actor, self_sent, group, *, coverage=False, restricted=False):
+        # A colon in a direct message can be part of the text. Dropping the
+        # prefix is safe for matching only when its speaker is compatible.
+        def same(term):
+            if not term:
+                return False
+            if self.truncated:
+                return (not coverage or len(term) >= 6) and text.startswith(term)
+            return text == term
+
+        if not self.prefix:
+            return same(self.whole) or same(self.rest)
+        if not group and same(self.whole):
+            return True
+        if restricted:
+            return same(self.whole) or same(self.rest)
+        if self_sent or actor == "self":
+            return False
+        if actor in ("peer", "unknown", "", None):
+            # An unattributed group message does not prove a particular
+            # speaker. Retain the preview separately instead of guessing.
+            return same(self.whole)
+        return self.prefix == source.normalized(actor) and (same(self.whole) or same(self.rest))
+
+
 def _proved_absent(db, history, item):
     """A weak prefix may suppress an extra preview. It can never identify a sender."""
     sid, row = item.session, item.row
@@ -206,13 +241,15 @@ def _proved_absent(db, history, item):
     start, end = row.time, item.end
     if any(replay_guards.crosses(replay_guards.gaps(db, s), start, None, end - 1, None) for s in ids):
         return False
-    tokens = item.tokens
+    summary = _Summary.parse(row.body, item.truncated)
+    grouped = sid in history.groups or sid.endswith("@chatroom")
     for group in buckets:
         for other in group:
             if start - plan.HOUR <= other.at < end + plan.HOUR:
                 if other.may_have_recalled(start) or (other.deleted and start <= other.at < end):
                     return False
-                if other.text in tokens or (item.truncated and any(other.text.startswith(t) for t in tokens)):
+                if summary.matches(other.text, other.actor, other.self_sent, grouped,
+                                   restricted=other.deleted or other.recall):
                     return False
     return True
 
@@ -244,25 +281,6 @@ def _present(db, item):
                           (item.row.native,)).fetchone() is not None)
 
 
-class _PreviewStore(HubStore):
-    """Use the Hub batch's native deferred archive queue only for our own previews.
-
-    Calling the ordinary immediate append here would leave an uncommitted L0
-    row if a second row or the final consent recheck failed. The Hub owns
-    flushing the queue after validation and clearing it on rollback.
-    """
-
-    def _append_raw_event(self, event):
-        if (event["source"] != "wechat" or event["kind"] != KIND
-                or event["provenance"]["connector"] != CONNECTOR or self._batch.conn is None):
-            raise ValueError("Unexpected append in preview batch")
-        privacy = event["privacy"]
-        if (privacy.get("tier") != "local_only" or privacy.get("locked") is not True
-                or privacy.get("device_bound") is not True):
-            raise ValueError("Changed preview visibility")
-        self._batch.deferred_archives.append(dict(event))
-
-
 def accept(root, request):
     policy = _settings(root)
     database = restore._check_database(root)
@@ -284,7 +302,9 @@ def accept(root, request):
     device = restore._device()
     # Keep the full-text check out of the writer transaction. Fail and retry on
     # any intervening commit. The immutable archive also vetoes withdrawn text.
-    with closing(_PreviewStore(root)) as store, closing(sqlite3.connect((root / "hub.sqlite3").as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+    with closing(restore.SupplementStore(root, kind=KIND, connector=CONNECTOR, mode=MODE)) as store, closing(
+        sqlite3.connect((root / "hub.sqlite3").as_uri() + "?mode=ro", uri=True, timeout=3)
+    ) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA temp_store=MEMORY")
@@ -380,13 +400,14 @@ def coverage(root):
             counts["previews"] += 1
             ctx, body = item["context"], item["content"]["text"]
             at, end = ctx["source_start_ms"], ctx["source_end_ms"]
-            sender, rest = source.split(body)
-            terms = {source.normalized(ELLIPSIS.sub("", x)) for x in (rest, body)} - {""}
+            summary = _Summary.parse(body, ctx["truncated"])
             # The list carries an approximate message date. Observation-time
             # foreground OCR can arrive later. Never match on title alone.
             hits = 0
             for idx, record in enumerate(db.execute("""
-                SELECT actor,body_text,kind,t_start FROM raw_events
+                SELECT actor,body_text,kind,t_start,
+                       json_extract(event_json,'$.context.bubble_side') AS side,
+                       json_extract(event_json,'$.context.is_group') AS grouped FROM raw_events
                 WHERE source='wechat' AND kind IN ('message','notification_message','visible_message')
                  AND t_start>=? AND t_start<? AND deleted=0 AND valid_until IS NULL
                  AND privacy_tier!='redacted' AND json_valid(event_json)
@@ -406,10 +427,8 @@ def coverage(root):
                 if ELLIPSIS.search(record["body_text"] or ""):
                     continue
                 text = source.normalized(record["body_text"] or "")
-                if sender and record["actor"] not in ("unknown", "peer", sender) and text != source.normalized(body):
-                    continue
-                if any((text == t and not ctx["truncated"]) or
-                       (ctx["truncated"] and len(t) >= 6 and text.startswith(t)) for t in terms):
+                grouped = bool(record["grouped"]) or ctx["session_id"].endswith("@chatroom")
+                if summary.matches(text, record["actor"], record["side"] == "self", grouped, coverage=True):
                     hits += 1
                     if hits > 1:
                         break

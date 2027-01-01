@@ -281,11 +281,21 @@ final class CatchupDriver: @unchecked Sendable {
                     LocalSupplement.catchupApproved(in: root) &&
                     ChatControlStamp(in: root) == controls
             }
-            health.recordSupplement(.catchup, result)
-            lock.withLock {
+            // A lock, suspension or consent change can cancel the child after
+            // launch. Preserve any confirmed count, without reporting a fault
+            // or forcing the long error backoff after the owner resumes.
+            let allowed = sessionAvailable() && LocalSupplement.catchupApproved(in: root)
+                && ChatControlStamp(in: root) == controls
+            let report = lock.withLock { () -> SupplementResult in
+                let cancelled = generation != ticket || !allowed
+                if cancelled { schedule.suspend() }
                 schedule.finished(at: ProcessInfo.processInfo.systemUptime, succeeded: result.ok,
-                                  created: result.created, retry: result.retryable)
+                                  created: result.created, retry: result.retryable || cancelled)
+                return cancelled && result.status == "unavailable"
+                    ? SupplementResult(status: "paused", created: result.created, skipped: result.skipped)
+                    : result
             }
+            health.recordSupplement(.catchup, report)
         }
     }
 }
