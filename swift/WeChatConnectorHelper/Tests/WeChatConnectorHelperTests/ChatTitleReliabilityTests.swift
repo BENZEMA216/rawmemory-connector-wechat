@@ -659,6 +659,64 @@ final class ChatTitleReliabilityTests: XCTestCase {
 
     // MARK: - 6. Wide sidebarless detached pop-out chat window
 
+    func testContinuousTitleAtTheOldCropBoundaryHasOneIdentity() throws {
+        let (sensor, _) = makeSensor()
+        let longName = "Raw Memory Core Engineering Architecture Release Coordination Working Group"
+        for (base, suffix) in [
+            (longName, " VIP"), (longName, " PRIVATE"), (longName, " (28)"),
+            (longName, " International Steering Committee (42)"),
+            ("2027年第一季度端侧个人记忆系统架构评审与发布协同核心工作总群推进联席小组", " 隐私")
+        ] {
+            let image = try renderWindow(width: 3024, height: 1800, sidebarWidth: 560) { _, _, h, pane in
+                let width = drawText(base, x: pane + 46, topFromTop: 36, height: h)
+                _ = drawText(suffix, x: pane + 46 + width, topFromTop: 36, height: h)
+            }
+            let left = sensor.detectPaneLeft(cgImage: image, hasSidebar: true)
+            let header = try XCTUnwrap(sensor.readChatHeader(image, paneLeft: left))
+            let actual = ChatAmbientPolicy.chatTitle(header.label)
+            let expected = ChatAmbientPolicy.chatTitle(base + suffix)
+            XCTAssertEqual(ChatAmbientPolicy.canonicalSessionID(for: actual.display),
+                           ChatAmbientPolicy.canonicalSessionID(for: expected.display), header.label)
+            XCTAssertEqual(actual.hasCount, expected.hasCount)
+            var restricted = ChatAmbientPolicy(ocrCaptureAllLocalOnly: false)
+            restricted.allowSessions = [ChatAmbientPolicy.canonicalSessionID(for: base)]
+            restricted.ambientExcludeTitles = [ChatAmbientPolicy.canonicalSessionKey(for: base + suffix)]
+            let output = try sensor.processCapturedImage(
+                image, bundleIdentifier: "com.tencent.xinWeChat", windowTitle: "微信",
+                windowWidth: 1512, window: 380, policy: restricted, force: true
+            )
+            if case .produced = output { XCTFail("An allowed prefix cannot authorize the excluded room") }
+        }
+    }
+
+    func testTrafficLightsOnDetachedDarkAndLightWindows() throws {
+        let (sensor, _) = makeSensor()
+        let p = ChatAmbientPolicy(ocrCaptureAllLocalOnly: true)
+        for dark in [true, false] {
+            for (width, centerY, title) in [(1500, 52, "ORCHARD ROOM (16)"),
+                                             (1500, 44, "ORCHARD ROOM (16)"), (1000, 44, "产品组 (12)")] {
+                let image = try renderWindow(width: width, height: width == 1000 ? 800 : 1000,
+                                             sidebarWidth: 0, dark: dark, sidebarContent: false) { ctx, _, h, _ in
+                    for (n, c) in [NSColor.systemRed, .systemYellow, .systemGreen].enumerated() {
+                        ctx.setFillColor(c.cgColor)
+                        ctx.fillEllipse(in: CGRect(x: 28 + n * 40, y: Int(h) - centerY - 12, width: 24, height: 24))
+                    }
+                    _ = drawText(title, x: 184, topFromTop: 36, height: h, color: dark ? .white : .black)
+                }
+                let outcome = try sensor.processCapturedImage(
+                    image, bundleIdentifier: "com.tencent.xinWeChat", windowTitle: title,
+                    windowWidth: Double(width) / 2, window: 381, policy: p, force: true
+                )
+                guard case .produced(let label, let events, _) = outcome else {
+                    XCTFail("Missed detached chat at \(width) \(centerY) dark \(dark)")
+                    continue
+                }
+                XCTAssertEqual(label, ChatAmbientPolicy.displayTitle(title))
+                XCTAssertEqual(events.count, 1)
+            }
+        }
+    }
+
     func testWideSidebarlessDetachedWindowRecognizesHeaderWithoutSidebarFallback() throws {
         let (sensor, _) = makeSensor()
         let policy = ChatAmbientPolicy(ocrCaptureAllLocalOnly: true)
