@@ -317,12 +317,11 @@ final class NativeWeChatNotifSensor {
         let nowSec = Date().timeIntervalSince1970
 
         // Group sender split ("Alice: 明天十点同步")
-        var isGroup = rawTitle.range(of: #"[（(]\d+[）)]$"#, options: .regularExpression) != nil
-        var actor = ChatAmbientPolicy.displayTitle(rawTitle)
+        let title = ChatAmbientPolicy.chatTitle(rawTitle)
+        var sender: String?
         var bodyText = cleanBody
-        if !subtitle.isEmpty && subtitle != normName && subtitle != actor {
-            isGroup = true
-            actor = subtitle
+        if !subtitle.isEmpty && subtitle != normName && subtitle != title.display && subtitle != rawTitle {
+            sender = subtitle
         } else if let colonIdx = cleanBody.firstIndex(where: { $0 == ":" || $0 == "：" }),
                   cleanBody.range(of: #"^(?:[「『“"'>【({\[]|回复|回覆|(?i:reply(?:ing)?\s+to\b))"#,
                                   options: .regularExpression) == nil,
@@ -332,12 +331,13 @@ final class NativeWeChatNotifSensor {
             if !candSender.isEmpty && candSender.count <= 36 && !candBody.isEmpty && !candBody.hasPrefix("//")
                 && !candSender.lowercased().hasPrefix("http") && Int(candSender) == nil
             {
-                isGroup = true
-                actor = candSender
+                sender = candSender
                 bodyText = candBody
             }
         }
         guard Self.isMessageBody(bodyText) else { return nil }
+        let isGroup = title.hasCount || sender != nil
+        let actor = WeChatText.incomingActor(sender ?? (isGroup ? "peer" : title.display))
 
         let sid = resolved.sid
         let finalName = resolved.name

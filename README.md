@@ -46,7 +46,9 @@
 - **收藏 / 订阅号消息** + 可选 **视频号文案 / 微信小程序**
 - **离线导出导入**：支持粘贴合并转发、WeFlow / Arkme / JSONL / CSV / TXT / ZIP
 
-## 0.4.9 采样范围
+## 0.4.10 采样范围
+
+群聊里，窗口和通知共用群标题的识别规则。群人数或静音图标变化时，会话编号保持不变。助手只用当前气泡旁的昵称或当前通知里的发言人信息。没有可靠昵称时，保留能识别的正文，发言人记为 `peer`（群成员未知）。对方昵称即使叫 `self` 或「我」，也不会凭名字判成本人。更新只影响后续识别，不重写旧消息。
 
 切入微信时窗口可能还在加载。助手立即检查一次，约 0.6 秒后复查，之后每 3 秒检查。切走或锁屏会取消定时检查。窗口不可见、采集暂停或权限不足时不会读取消息。新版本沿用本机设置，首次替换临时签名的助手时，系统可能要求重新授权录屏或辅助功能。
 
@@ -106,7 +108,8 @@
 
 - `ocr_attempts` 与 `last_ocr_attempt_ms` 记录进入识别流程的次数及最近时间。相同画面、未找到候选、读取错误分别记入 `ocr_unchanged`、`ocr_no_candidates`、`ocr_read_errors`。取消或策略变化可能使一次尝试提前结束。
 - `ocr_no_window` 记录前台检查时没有可读窗口的次数。`ocr_no_header` 和 `ocr_no_body` 分列未找到标题、找到标题但没有可入库消息的次数，两者已包括在 `ocr_no_candidates` 里。
-- `ocr_self_candidates` 和 `ocr_group_sender_unknown` 分别记录识别出的本人消息候选和未识别出发送者的群消息候选。`ocr_duplicate`、`notif_duplicate` 记录投递前过滤的重复候选。
+- `ocr_header_text_rejected` 统计标题区读到了文字但未能组成可信标题的次数，已包括在 `ocr_no_header` 里。计数不含标题原文或截图。
+- `ocr_self_candidates` 统计本人的消息候选。`ocr_group_peer_candidates` 统计群里其他成员的消息候选，其中未认出昵称的计入 `ocr_group_sender_unknown`。同一条消息可能多次出现在画面中，这些计数均在去重前产生。`ocr_duplicate`、`notif_duplicate` 记录投递前过滤的重复候选。
 - `notif_` 和 `ocr_` 分别统计通知与识别。每批结束重试后，`candidates` 记入候选条数，`created` 只记服务确认的新增条数。无法确认结果的候选进入 `unconfirmed`。成功去重可能使新增为零。
 - 计数不包含联系人、正文或窗口名。助手没有设备全部消息的独立清单，不能据此计算历史漏采率。旧任务超时后返回时不会中断接替它的新任务。
 
@@ -121,7 +124,7 @@ CODESIGN_IDENTITY="$LOCAL_SIGNING_IDENTITY" ./scripts/build_plugin.sh
 ```
 
 构建完成后将在 `dist/` 产出：
-- `rawmemory-connector-wechat-v0.4.9.rmplugin`（本地构建产物，发布前需校验）
+- `rawmemory-connector-wechat-v0.4.10.rmplugin`（本地构建产物，发布前需校验）
 - `registry-entry.json`（含 SHA-256，可直接提交 PR 到社区目录仓库的 `registry.json`）
 
 ## 验证

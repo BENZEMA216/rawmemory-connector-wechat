@@ -39,15 +39,20 @@ struct ChatAmbientPolicy: Equatable {
     private static let iconArtifactGlyphs = Set("□▢◯⊕⊗✕×≡⋮⋯▸▾◂▴⊞⊡🔔🔕📌·…".unicodeScalars)
     private static let singleBoxGlyphs: Set<Character> = ["回", "口", "囗", "十", "一", "二", "三", "丨", "日", "目", "田"]
 
-    static func displayTitle(_ raw: String) -> String {
+    // Window captions, Vision and notification titles must agree about muted groups.
+    // Strip the count and return its presence from the same cleaned string.
+    static func chatTitle(_ raw: String) -> (display: String, hasCount: Bool) {
         var s = raw.precomposedStringWithCompatibilityMapping
         s = s.unicodeScalars.filter { !iconArtifactGlyphs.contains($0) }.map(String.init).joined()
         s = WeChatText.singleLine(s)
         if let range = s.range(of: #"\s*[（(]\d+[）)]$"#, options: .regularExpression) {
             s.removeSubrange(range)
+            return (s, true)
         }
-        return s
+        return (s, false)
     }
+
+    static func displayTitle(_ raw: String) -> String { chatTitle(raw).display }
 
     static func normalizeTitle(_ raw: String) -> String {
         // Keep historical matching keys stable without removing spaces from the displayed title.

@@ -484,7 +484,7 @@ class ConfigMigrationTests(unittest.TestCase):
     def test_manifest_conforms_strictly_to_plugin_configs_rule_without_legacy_exception(self):
         manifest_path = Path(__file__).resolve().parent.parent / "manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.4.9")
+        self.assertEqual(manifest["version"], "0.4.10")
         cfg = manifest["config_file"]
         self.assertEqual(cfg, CANONICAL_CONFIG_RELPATH)
         self.assertEqual(cfg, f"plugin_configs/{manifest['id']}.json")

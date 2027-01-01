@@ -33,6 +33,12 @@ enum WeChatText {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Only a genuine outgoing bubble or an explicit system notice can assert ownership.
+    static func incomingActor(_ name: String) -> String {
+        let key = uiMarker(name).precomposedStringWithCompatibilityMapping.lowercased()
+        return key.isEmpty || key == "self" || key == "我" || key == "peer" ? "peer" : name
+    }
+
     /// Drop actual short login codes without suppressing normal discussion of sign-in.
     static func containsAccessCode(_ raw: String) -> Bool {
         guard raw.unicodeScalars.contains(where: CharacterSet.decimalDigits.contains) else { return false }
@@ -178,7 +184,7 @@ enum WeChatRichContext {
             let prefix = clean.dropLast(zhSuffix.count)
                 .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'“”「」")))
             if !prefix.isEmpty && prefix.count <= 40 {
-                return RecallInfo(actor: prefix == "你" ? "self" : String(prefix))
+                return RecallInfo(actor: prefix == "你" ? "peer" : WeChatText.incomingActor(prefix))
             }
         }
         let enSuffix = " recalled a message"
@@ -186,7 +192,8 @@ enum WeChatRichContext {
             let prefix = clean.dropLast(enSuffix.count)
                 .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'“”")))
             if !prefix.isEmpty && prefix.count <= 40 {
-                return RecallInfo(actor: prefix.caseInsensitiveCompare("you") == .orderedSame ? "self" : String(prefix))
+                return RecallInfo(actor: prefix.caseInsensitiveCompare("you") == .orderedSame
+                                  ? "peer" : WeChatText.incomingActor(prefix))
             }
         }
         return nil

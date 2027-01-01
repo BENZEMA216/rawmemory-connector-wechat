@@ -314,8 +314,8 @@ final class DaemonHealthTracker: @unchecked Sendable {
         var ocrAttempts = 0
         var ocrUnchanged = 0
         var ocrNoCandidates = 0
-        var ocrNoHeader = 0, ocrNoBody = 0, ocrNoWindow = 0
-        var ocrSelfCandidates = 0, ocrGroupSenderUnknown = 0
+        var ocrNoHeader = 0, ocrHeaderTextRejected = 0, ocrNoBody = 0, ocrNoWindow = 0
+        var ocrSelfCandidates = 0, ocrGroupPeerCandidates = 0, ocrGroupSenderUnknown = 0
         var ocrDuplicate = 0, notifDuplicate = 0
         var ocrReadErrors = 0
         var lastOcrAttemptMs: Int64 = 0
@@ -348,9 +348,11 @@ final class DaemonHealthTracker: @unchecked Sendable {
                 "ocr_unchanged": ocrUnchanged,
                 "ocr_no_candidates": ocrNoCandidates,
                 "ocr_no_header": ocrNoHeader,
+                "ocr_header_text_rejected": ocrHeaderTextRejected,
                 "ocr_no_body": ocrNoBody,
                 "ocr_no_window": ocrNoWindow,
                 "ocr_self_candidates": ocrSelfCandidates,
+                "ocr_group_peer_candidates": ocrGroupPeerCandidates,
                 "ocr_group_sender_unknown": ocrGroupSenderUnknown,
                 "ocr_duplicate": ocrDuplicate,
                 "notif_duplicate": notifDuplicate,
@@ -468,13 +470,16 @@ final class DaemonHealthTracker: @unchecked Sendable {
     }
 
     enum Channel { case ocr, notification }
-    enum ReadOutcome { case unchanged, noCandidates, noHeader, noBody, noWindow, error }
+    enum ReadOutcome { case unchanged, noCandidates, noHeader, rejectedHeaderText, noBody, noWindow, error }
 
     func recordRead(_ outcome: ReadOutcome) {
         lock.withLock {
             switch outcome {
             case .unchanged: state.ocrUnchanged += 1
             case .noCandidates: state.ocrNoCandidates += 1
+            case .rejectedHeaderText:
+                state.ocrHeaderTextRejected += 1
+                fallthrough
             case .noHeader:
                 state.ocrNoCandidates += 1
                 state.ocrNoHeader += 1
@@ -488,14 +493,18 @@ final class DaemonHealthTracker: @unchecked Sendable {
     }
 
     func recordChatCandidates(_ events: [[String: Any]]) {
-        var own = 0, unknown = 0
+        var own = 0, groupPeers = 0, unknown = 0
         for event in events where event["kind"] as? String == "visible_message" {
             guard let context = event["context"] as? [String: Any] else { continue }
             if context["bubble_side"] as? String == "self" { own += 1 }
-            else if context["is_group"] as? Bool == true && event["actor"] as? String == "peer" { unknown += 1 }
+            else if context["is_group"] as? Bool == true {
+                groupPeers += 1
+                if event["actor"] as? String == "peer" { unknown += 1 }
+            }
         }
         lock.withLock {
             state.ocrSelfCandidates += own
+            state.ocrGroupPeerCandidates += groupPeers
             state.ocrGroupSenderUnknown += unknown
         }
     }

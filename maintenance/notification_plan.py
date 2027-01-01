@@ -241,8 +241,9 @@ class History:
         if native_id(notice) in self.native:
             return ("recorded" if native_id(notice) in self.current else "archive_only"), None
         # Never remove a colon prefix from an unconfirmed, potentially direct message.
-        group = sid in self.groups or bool(re.search(r"[（(]\d+[）)]$", notice.title))
-        actor = sender if sender and group else ("peer" if group else source.display(notice.title))
+        display, has_count = source.chat_title(notice.title)
+        group = sid in self.groups or has_count
+        actor = source.incoming_actor((sender or "peer") if group else display)
         body = text if group else source.PREFIXES.sub("", notice.body).strip()
         tokens = {source.normalized(t) for t in (text, notice.body, body)}
         matches = []

@@ -113,9 +113,19 @@ def digest(value) -> str:
     return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def display(s: str) -> str:
+def chat_title(s: str) -> tuple[str, bool]:
     clean = unicodedata.normalize("NFKC", s).translate(ICONS)
-    return re.sub(r"\s*\(\d+\)$", "", " ".join(clean.split()))
+    name, count = re.subn(r"\s*\(\d+\)$", "", " ".join(clean.split()))
+    return name, bool(count)
+
+
+def display(s: str) -> str:
+    return chat_title(s)[0]
+
+
+def incoming_actor(name: str) -> str:
+    marker = unicodedata.normalize("NFKC", name.replace("\u200c", "").replace("\u200d", ""))
+    return "peer" if marker.strip().lower() in {"", "self", "我"} else name
 
 
 def key(s: str) -> str:

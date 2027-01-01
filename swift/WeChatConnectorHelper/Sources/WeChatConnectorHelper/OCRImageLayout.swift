@@ -6,16 +6,67 @@ import Vision
 extension NativeWeChatOCRSensor {
     private func estimatePaneLeft(width: Int, hasSidebar: Bool) -> Double {
         guard hasSidebar else { return 0.02 }
-        let logicalW = width >= 1300 ? Double(width) / 2.0 : Double(width)
-        return min(0.42, max(0.14, 310.0 / max(1.0, logicalW)))
+        let logicalW = width >= 900 ? Double(width) / 2.0 : Double(width)
+        return min(0.54, max(0.08, 310.0 / max(1.0, logicalW)))
+    }
+
+    /// Detect when a wide standalone chat window has no sidebar (uniform canvas and full-width header/composer rule).
+    private func looksLikeSinglePaneWithoutSidebar(_ image: CGImage) -> Bool {
+        let sampleW = 160
+        let sampleH = min(196, image.height)
+        guard image.width >= 600, image.height >= 400, sampleH >= 150,
+              let strip = image.cropping(to: CGRect(x: 0, y: 0, width: image.width, height: sampleH)),
+              let ctx = CGContext(
+                  data: nil, width: sampleW, height: sampleH, bitsPerComponent: 8,
+                  bytesPerRow: sampleW, space: CGColorSpaceCreateDeviceGray(),
+                  bitmapInfo: CGImageAlphaInfo.none.rawValue
+              ),
+              let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self)
+        else { return false }
+        ctx.interpolationQuality = .medium
+        ctx.draw(strip, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+
+        // A main window's dark icon rail produces a large luma drop near the far-left edge.
+        let probeRow = min(sampleH - 4, 48)
+        let leftLuma = Int(pixels[probeRow * sampleW + 4])
+        let rightLuma = Int(pixels[probeRow * sampleW + sampleW - 8])
+        guard abs(leftLuma - rightLuma) <= 12 else { return false }
+
+        let maxRow = min(184, sampleH - 4)
+        for row in 72...maxRow {
+            var leftHits = 0
+            for col in 6..<26 {
+                let offset = row * sampleW + col
+                if abs(Int(pixels[offset]) - Int(pixels[offset - 3 * sampleW])) >= 3 { leftHits += 1 }
+            }
+            guard leftHits * 10 >= 20 * 9 else { continue }
+            var rightHits = 0
+            var lumSum = 0
+            var lumSqSum = 0
+            for col in 80..<(sampleW - 4) {
+                let offset = row * sampleW + col
+                let cur = Int(pixels[offset])
+                if abs(cur - Int(pixels[offset - 3 * sampleW])) >= 3 { rightHits += 1 }
+                lumSum += cur
+                lumSqSum += cur * cur
+            }
+            let rightSpan = (sampleW - 4) - 80
+            if rightHits * 10 >= rightSpan * 9 {
+                let mean = Double(lumSum) / Double(rightSpan)
+                let variance = max(0.0, Double(lumSqSum) / Double(rightSpan) - mean * mean)
+                if variance <= 35.0 { return true }
+            }
+        }
+        return false
     }
 
     /// Detect the vertical 1px/2px separator column between WeChat's chat-list sidebar and right chat pane in <1ms.
     func detectPaneLeft(cgImage: CGImage, hasSidebar: Bool) -> Double {
         let fallback = estimatePaneLeft(width: cgImage.width, hasSidebar: hasSidebar)
         guard hasSidebar, cgImage.width >= 600, cgImage.height >= 400 else { return fallback }
-        let cropX = Int(Double(cgImage.width) * 0.13)
-        let cropMaxX = Int(Double(cgImage.width) * 0.48)
+        // Start past WeChat's ~60pt (120px at 2x) far-left icon rail while still reaching narrow sidebars on 4K/5K/6K displays.
+        let cropX = max(Int(Double(cgImage.width) * 0.07), min(Int(Double(cgImage.width) * 0.18), 260))
+        let cropMaxX = min(Int(Double(cgImage.width) * 0.56), max(Int(Double(cgImage.width) * 0.30), 1160))
         let cropW = cropMaxX - cropX
         let cropY = Int(Double(cgImage.height) * 0.16)
         let cropH = Int(Double(cgImage.height) * 0.78) - cropY
@@ -72,9 +123,12 @@ extension NativeWeChatOCRSensor {
                 }
             }
         }
-        guard bestX > 0 else { return fallback }
+        guard bestX > 0 else {
+            return looksLikeSinglePaneWithoutSidebar(cgImage) ? 0.02 : fallback
+        }
         let detected = (Double(cropX) + (Double(bestX) + 0.5) * Double(cropW) / Double(sampleW)) / Double(cgImage.width)
-        return min(0.48, max(0.13, detected + 0.003))
+        let inset = max(2.0, min(6.0, Double(cgImage.width) * 0.003)) / Double(cgImage.width)
+        return min(0.56, max(0.07, detected + inset))
     }
 
     /// A resized composer can be much taller than the default, while a tall Retina window can have a shorter relative composer.
@@ -152,14 +206,24 @@ extension NativeWeChatOCRSensor {
         var h: Double
         var confidence: Float
         var isGreen: Bool
+        /// A faint fragment may corroborate a nickname but may never become body text.
+        var labelOnly = false
+
+        static func isMemberCountFragment(_ text: String) -> Bool {
+            text.range(of: #"^[（(]\s*\d{1,5}\s*[）)]$"#, options: .regularExpression) != nil
+        }
 
         func cleaned(header: Bool = false) -> ObsItem? {
-            guard confidence >= (header ? 0.35 : 0.30) else { return nil }
+            cleaned(header: header, minLongConfidence: header ? 0.35 : 0.30)
+        }
+
+        func cleaned(header: Bool, minLongConfidence: Float) -> ObsItem? {
+            guard confidence >= minLongConfidence else { return nil }
             var item = self
             item.text = WeChatText.sanitize(text, as: header ? .ocrTitle : .ocr)
-            guard item.text.unicodeScalars.count > 3 || confidence >= 0.50 else { return nil }
-            // Vision often reads a group's member count as a separate, punctuation-heavy fragment.
-            let memberCount = header && item.text.range(of: #"^[（(]\d+[）)]$"#, options: .regularExpression) != nil
+            // Vision often reads a group's member count as a separate, short, punctuation-heavy fragment.
+            let memberCount = header && Self.isMemberCountFragment(item.text)
+            guard memberCount || item.text.unicodeScalars.count > 3 || confidence >= 0.50 else { return nil }
             guard memberCount || OCRQuality.accepts(item.text, title: header) else { return nil }
             return item
         }
@@ -185,6 +249,7 @@ extension NativeWeChatOCRSensor {
         let bytes: [UInt8]
         let area: CGRect
         let canvasLuma: Int?
+        let image: CGImage
 
         init?(cgImage: CGImage, area: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)) {
             let w = cgImage.width
@@ -200,6 +265,7 @@ extension NativeWeChatOCRSensor {
             ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
             self.width = w
             self.height = h
+            self.image = cgImage
             self.bytes = buf
             self.area = area
             self.canvasLuma = Self.estimateCanvasLuma(bytes: buf, width: w, height: h)
@@ -606,79 +672,5 @@ extension NativeWeChatOCRSensor {
         try handler.perform([req])
         if let e = errOut { throw e }
         return (out, rgba)
-    }
-
-    struct ChatHeader {
-        let label: String
-        /// Bottom-left Vision coordinates, excluding the divider.
-        let bodyTop: Double
-    }
-
-    /// The capture is always requested at 2x. The title stays the same height in points even when
-    /// a window is stretched across the display. A missing divider leaves an untrusted gap.
-    private func headerBounds(_ image: CGImage, paneLeft: Double) -> (titleEnd: Int, bodyStart: Int) {
-        let fallback = (100, 136)
-        let width = 160, height = min(176, image.height)
-        guard image.height >= 320, image.width >= 320, height >= 150,
-              let strip = image.cropping(to: CGRect(x: 0, y: 0, width: image.width, height: height)),
-              let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                                  bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
-                                  bitmapInfo: CGImageAlphaInfo.none.rawValue),
-              let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return fallback }
-        ctx.interpolationQuality = .medium
-        ctx.draw(strip, in: CGRect(x: 0, y: 0, width: width, height: height))
-        let start = max(0, Int((paneLeft + 0.03) * Double(width))), end = width - 4
-        guard end - start >= 16 else { return fallback }
-        // A full-width change in luminance can be a faint line in dark mode or a solid bar.
-        // Compare three pixels apart across the pane to ignore shorter text and icon edges.
-        let maxRow = min(164, height - 4)
-        for row in 84...maxRow {
-            var hits = 0
-            for col in start..<end {
-                let offset = row * width + col
-                if abs(Int(pixels[offset]) - Int(pixels[offset - 3 * width])) >= 5 { hits += 1 }
-            }
-            if hits * 10 >= (end - start) * 9 {
-                return (max(84, row - 2), row + 4)
-            }
-        }
-        return fallback
-    }
-
-    /// Use one title observation for both surface classification and session routing.
-    func readChatHeader(_ image: CGImage, paneLeft: Double) throws -> ChatHeader? {
-        let bounds = headerBounds(image, paneLeft: paneLeft)
-        let rect = CGRect(x: ceil(Double(image.width) * paneLeft), y: 0,
-                          width: floor(Double(image.width) * (1 - paneLeft) * 0.72),
-                          height: CGFloat(bounds.titleEnd))
-        guard let cropped = image.cropping(to: rect) else { return nil }
-        let obs = try runVisionOCR(on: cropped, probeGreen: false)
-        guard let label = Self.leftHeaderGroup(from: obs, paneLeft: 0, paneWidth: 1,
-                                               maxStartRelX: 0.30) else { return nil }
-        return ChatHeader(label: label, bodyTop: 1 - Double(bounds.bodyStart) / Double(image.height))
-    }
-
-    /// Never fall through to a lower row after rejecting a title or one of its suffixes.
-    static func leftHeaderGroup(
-        from observations: [ObsItem], paneLeft: Double, paneWidth: Double, maxStartRelX: Double
-    ) -> String? {
-        let candidates = observations.filter { $0.x >= paneLeft && $0.x < paneLeft + paneWidth }
-        func middle(_ item: ObsItem) -> Double { item.y + 0.5 * item.h }
-        guard let top = candidates.max(by: { middle($0) < middle($1) }) else { return nil }
-        let row = candidates.filter {
-            let tolerance = min(0.12, max(0.015, 0.75 * max($0.h, top.h)))
-            return middle(top) - middle($0) <= tolerance
-        }.sorted { $0.x < $1.x }
-        // A clipped name or a second group could turn an unapproved room into an approved prefix.
-        guard let first = row.first, (first.x - paneLeft) / paneWidth <= maxStartRelX,
-              row.allSatisfy({ ($0.x + $0.w - paneLeft) / paneWidth < 0.96 }) else { return nil }
-        var right = first.x, fragments: [String] = []
-        for item in row {
-            if item.x - right > 0.06 * paneWidth { return nil }
-            guard item.cleaned(header: true) != nil else { return nil }
-            fragments.append(item.text)
-            right = max(right, item.x + item.w)
-        }
-        return fragments.joined(separator: " ")
     }
 }
