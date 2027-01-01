@@ -127,7 +127,7 @@ extension NativeWeChatOCRSensor {
         return tiles
     }
 
-    private func upscaleAndPadTile(_ tile: CGImage, bgGray: UInt8, padX: Int, padY: Int) -> CGImage? {
+    func upscaleAndPadTile(_ tile: CGImage, bgGray: UInt8, padX: Int, padY: Int) -> CGImage? {
         let sw = tile.width * 2
         let sh = tile.height * 2
         let nw = sw + padX * 2

@@ -213,7 +213,9 @@ extension NativeWeChatOCRSensor {
             } else {
                 foreignStreak = 0
             }
-            if bubbleHits >= 5 {
+            // A short voice bubble may span only four of seven samples above
+            // a wide text bubble. Still require a run of fill and a distinct gap.
+            if bubbleHits >= 4 {
                 bubbleStreak += 1
                 if bubbleStreak >= 3 { enteredBubble = true }
                 canvasAfterBubbleStreak = 0

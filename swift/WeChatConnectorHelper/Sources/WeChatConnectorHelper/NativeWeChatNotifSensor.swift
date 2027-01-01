@@ -320,7 +320,10 @@ final class NativeWeChatNotifSensor {
         let title = ChatAmbientPolicy.chatTitle(rawTitle)
         var sender: String?
         var bodyText = cleanBody
-        if !subtitle.isEmpty && subtitle != normName && subtitle != title.display && subtitle != rawTitle {
+        // AX can repeat the room name without its mute icon or with a different
+        // count format. In that case the sender still precedes the message.
+        if !subtitle.isEmpty,
+           ChatAmbientPolicy.canonicalSessionKey(for: subtitle) != ChatAmbientPolicy.canonicalSessionKey(for: rawTitle) {
             sender = subtitle
         } else if let colonIdx = cleanBody.firstIndex(where: { $0 == ":" || $0 == "：" }),
                   cleanBody.range(of: #"^(?:[「『“"'>【({\[]|回复|回覆|(?i:reply(?:ing)?\s+to\b))"#,

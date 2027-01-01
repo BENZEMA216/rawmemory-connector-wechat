@@ -176,7 +176,8 @@ enum WeChatRichContext {
             .replacingOccurrences(of: #"\s*(?:重新编辑|Re-edit)$"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.count <= 80 else { return nil }
-        if clean == "你撤回了一条消息" || clean.caseInsensitiveCompare("You recalled a message") == .orderedSame {
+        if clean.range(of: #"^你\s*撤回了一条消息$"#, options: .regularExpression) != nil
+            || clean.caseInsensitiveCompare("You recalled a message") == .orderedSame {
             return RecallInfo(actor: "self")
         }
         let zhSuffix = "撤回了一条消息"

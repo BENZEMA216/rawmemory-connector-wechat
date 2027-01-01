@@ -493,7 +493,8 @@ extension NativeWeChatOCRSensor {
             var lastRelRight: Double
             var isGreen: Bool
             var surface: LineSurface
-            var hasQuotePill: Bool = false
+            var quoteSurface: LineSurface?
+            var hasQuotePill: Bool { quoteSurface != nil }
             var maxRelWidth: Double
             var recalled: Bool = false
             var recallActor: String? = nil
@@ -545,6 +546,11 @@ extension NativeWeChatOCRSensor {
                         onCanvas: onCanvas, puncChars: puncChars
                     )
                     if hasDistinctPeerBubbles {
+                        if Self.groupRoleBadges.contains(ln.text), surface == .canvas || surface == .unknown,
+                           followingBubble(at: i) != nil {
+                            pendingSender = .anonymousPeer
+                            continue
+                        }
                         if surface == .canvas && plausibleLabel {
                             if followingBubble(at: i) != nil {
                                 if let rgba, let label = checkSenderLabel(ln, in: rgba, budget: &senderCheckBudget),
@@ -641,17 +647,29 @@ extension NativeWeChatOCRSensor {
                     }()
                     let alignedWithPrev = (prev.side == "peer" && effectiveSide == "peer" && abs(entry.relLeft - prev.firstRelLeft) <= 0.06)
                         || (prev.side == "self" && abs(entry.relRight - prev.lastRelRight) <= 0.08 && entry.relRight >= 0.70)
-                    if (isLightQuotePill || isDarkQuotePill),
-                       alignedWithPrev,
-                       quoteGap >= minOverlap && quoteGap <= maxQuoteGap,
-                       (prev.hasQuotePill || Self.looksLikeQuotedLine(ln.text))
-                    {
+                    // A wrapped quote may end well left of the author bubble's
+                    // right edge. Follow its own text column and backing pixels.
+                    let continuesQuote: Bool = {
+                        guard let previous = prev.quoteSurface, let rgba,
+                              abs(entry.box.minX - prev.lastBox.minX) <= 0.02 * paneWidth,
+                              quoteGap <= max(prev.lastBox.height, ln.h) else { return false }
+                        switch (previous, surface) {
+                        case let (.quotePill(a), .quotePill(b)), let (.peerBubble(a), .peerBubble(b)):
+                            guard abs(a - b) <= 5 else { return false }
+                        default: return false
+                        }
+                        return !Self.hasVerticalCanvasSeparator(prevBox: prev.lastBox, nextBox: entry.box,
+                            isGreen: false, prevSurface: previous, rgba: rgba)
+                    }()
+                    let startsQuote = !prev.hasQuotePill && (isLightQuotePill || isDarkQuotePill)
+                        && alignedWithPrev && Self.looksLikeQuotedLine(ln.text)
+                    if quoteGap >= minOverlap && quoteGap <= maxQuoteGap && (startsQuote || continuesQuote) {
                         prev.lines.append(ln.text)
                         prev.yBottom = min(prev.yBottom, ln.y)
                         prev.lastBox = entry.box
                         prev.lastRelRight = max(prev.lastRelRight, entry.relRight)
                         prev.maxRelWidth = max(prev.maxRelWidth, entry.relWidth)
-                        prev.hasQuotePill = true
+                        prev.quoteSurface = surface
                         bubbles[bubbles.count - 1] = prev
                         continue
                     }

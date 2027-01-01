@@ -1027,7 +1027,19 @@ final class GroupSenderReliabilityTests: XCTestCase {
         )
     }
 
-    // 10. Names hidden (group nicknames OFF): short consecutive peer messages must never be swallowed as sender labels
+    func testRoleWordsInRealMessagesArePreserved() throws {
+        for (index, theme) in [Theme.lightWeChat4, .darkWeChat4].enumerated() {
+            let image = try renderGroupWindow(height: 1800, title: "GROUP CHAT (10)", theme: theme, bubbles: [
+                RenderedBubble(side: "peer", lines: ["群主"], yTopFromTop: 220, width: 125),
+                RenderedBubble(side: "peer", lines: ["管理员"], yTopFromTop: 307, width: 158),
+                RenderedBubble(side: "peer", lines: ["请确认人数"], yTopFromTop: 394, width: 280)
+            ])
+            let (_, events) = try XCTUnwrap(recognizeAuto(image, window: UInt32(776 + index)))
+            XCTAssertEqual(events.compactMap { ($0["content"] as? [String: String])?["text"] }, ["群主", "管理员", "请确认人数"])
+            XCTAssertEqual(events.compactMap { $0["actor"] as? String }, ["peer", "peer", "peer"])
+        }
+    }
+
     func testBadgeWithoutVisibleNameDoesNotBecomeAMessage() throws {
         let image = try renderGroupWindow(height: 2200, title: "STANDALONE REPRO (8)", labels: [
             RenderedLabel(text: "", yTopFromTop: 200, prefixBadgeText: "群主", prefixBadgeFill: .hex(235, 165, 55)),
@@ -1055,16 +1067,19 @@ final class GroupSenderReliabilityTests: XCTestCase {
     }
 
     func testShortQuoteContinuationDoesNotSwitchSides() throws {
-        let theme = Theme.lightWeChat4
-        let image = try renderGroupWindow(height: 2200, title: "SELF QUOTE REPRO (10)", bubbles: [
-            RenderedBubble(side: "self", lines: ["我来跟进"], yTopFromTop: 220, width: 180),
-            RenderedBubble(side: "self", lines: ["Carol: 请大家确认本周三上午评审文档", "谢谢"], yTopFromTop: 288,
-                           width: 480, fontSize: 22, padX: 14, padY: 10, linePitch: 28,
-                           fillOverride: theme.quoteFill, textColorOverride: theme.quoteText)
-        ])
-        let events = try XCTUnwrap(recognizeAuto(image, window: 763)).1
-        XCTAssertEqual(events.compactMap { $0["actor"] as? String }, ["self"])
-        XCTAssertTrue((events.first?["content"] as? [String: String])?["text"]?.hasSuffix("谢谢") ?? false)
+        for (index, theme) in [Theme.lightWeChat4, .darkWeChat4].enumerated() {
+            let image = try renderGroupWindow(height: 2200, title: "SELF QUOTE REPRO (10)", theme: theme, bubbles: [
+                RenderedBubble(side: "self", lines: ["我来跟进"], yTopFromTop: 220, width: 180),
+                RenderedBubble(side: "self", lines: ["Carol: 请大家确认本周三上午评审文档", "谢谢"], yTopFromTop: 288,
+                               width: 480, fontSize: 22, padX: 14, padY: 10, linePitch: 28,
+                               fillOverride: theme.quoteFill, textColorOverride: theme.quoteText),
+                RenderedBubble(side: "peer", lines: ["收到"], yTopFromTop: 415, width: 152)
+            ])
+            let events = try XCTUnwrap(recognizeAuto(image, window: UInt32(779 + index))).1
+            XCTAssertEqual(events.compactMap { $0["actor"] as? String }, ["self", "peer"], "\(summarize(events))")
+            XCTAssertTrue((events.first?["content"] as? [String: String])?["text"]?.hasSuffix("谢谢") ?? false)
+            XCTAssertEqual((events.last?["content"] as? [String: String])?["text"], "收到")
+        }
     }
 
     func testMixedScriptFaintLabelIsRecheckedOnItsOwnPixels() throws {
