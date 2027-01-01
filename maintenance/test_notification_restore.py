@@ -196,6 +196,11 @@ class RecoveryTests(unittest.TestCase):
         self.insert("成员甲: 同意", offset=2000)
         self.assertEqual(self.preview()["eligible"], 1)
 
+    def test_group_count_padding_matches_the_same_room(self):
+        self.assertEqual(source.chat_title("星光（ １６ ） 🔕"), ("星光", True))
+        self.assertEqual(source.chat_title("星光 (16) 春季"), ("星光 (16) 春季", False))
+        self.assertEqual(source.incoming_actor("ＰＥＥＲ"), "peer")
+
     def test_incoming_identity_recovery_matches_live_banner(self):
         self.insert("SELF：提醒带伞", title="实验房间 (17)")
         self.insert("我: 记得门卡", title="实验房间 (17)")

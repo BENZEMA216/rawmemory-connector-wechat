@@ -35,7 +35,7 @@ final class ChatIdentityIntegrationTests: XCTestCase {
     }
 
     func testMutedGroupUsesSameIdentityAndUnknownSenderAcrossSurfaces() throws {
-        for title in ["\(room) (16) 🔕", "\(room)（１６）", "\(room) (16)"] {
+        for title in ["\(room) (16) 🔕", "\(room)（１６）", "\(room) (16)", "\(room)（ １６ ） 🔕"] {
             for event in try [incoming([title, body]), bubble(title)] {
                 let ctx = event["context"] as? Event
                 XCTAssertEqual(ctx?["is_group"] as? Bool, true, title)
