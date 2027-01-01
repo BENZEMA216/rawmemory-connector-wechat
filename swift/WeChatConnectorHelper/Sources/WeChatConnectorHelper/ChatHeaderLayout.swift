@@ -257,6 +257,7 @@ extension NativeWeChatOCRSensor {
         let rect = CGRect(x: cropX, y: 0, width: cropW, height: CGFloat(bounds.titleEnd))
         guard let cropped = image.cropping(to: rect),
               let ink = inspectHeaderInk(cropped) else { return (nil, false) }
+        guard !Self.hasUnresolvedHeaderSymbol(cropped, ink: ink.columnHasInk) else { return (nil, true) }
         let tiles = headerTiles(width: cropped.width, ink: ink)
         let bodyTop = 1 - Double(bounds.bodyStart) / Double(image.height)
 

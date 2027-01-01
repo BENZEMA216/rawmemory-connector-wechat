@@ -693,7 +693,8 @@ final class ChatTitleReliabilityTests: XCTestCase {
         let (sensor, _) = makeSensor()
         let plain = "端侧研发组"
         let variants = ["🚀 端侧研发组 (8)", "端侧研发组 🎉 (8)", "端侧🚀研发组 (8)", "端侧研发组 🚀",
-                        "🚀端侧研发组", "端侧研发组🪴"]
+                        "🚀端侧研发组", "端侧研发组🪴", "⚽ 端侧研发组 (8)", "端侧⚽研发组 (8)",
+                        "端侧研发组 ⚽", "端侧研发组💬"]
         for dark in [false, true] {
             for (idx, title) in (variants + [plain + " (8)", plain + " (8) 🔕"]).enumerated() {
                 let img = try renderWindow(width: 1800, height: 1400, sidebarWidth: 560, dark: dark) { _, _, h, pane in
