@@ -8,6 +8,11 @@ struct ChatAmbientPolicy: Equatable {
     var ocrCaptureAllLocalOnly: Bool = false
     var ambientNotifEnabled: Bool = true
     var notifCaptureAllLocalOnly: Bool = false
+    var sidebarPreviewsEnabled: Bool = false
+    var notificationCatchupEnabled: Bool = false
+
+    var allowSidebar: Bool { sidebarPreviewsEnabled && ambientOcrEnabled && ocrCaptureAllLocalOnly }
+    var allowCatchup: Bool { notificationCatchupEnabled && ambientNotifEnabled && notifCaptureAllLocalOnly }
     var captureMomentsEnabled: Bool = true
     var captureArticlesEnabled: Bool = true
     var articlesDefaultShareable: Bool = false
@@ -307,7 +312,7 @@ struct ChatAmbientPolicy: Equatable {
         }
         let boolKeys = [
             "ambient_ocr_enabled", "ambient_notif_enabled", "ocr_capture_all_local_only",
-            "ocr_capture_all", "notif_capture_all",
+            "ocr_capture_all", "notif_capture_all", "sidebar_previews_enabled", "notification_catchup_enabled",
             "notif_capture_all_local_only", "enable_clipboard_bridge", "capture_moments_enabled",
             "capture_articles_enabled", "capture_favorites_enabled", "capture_channels_enabled",
             "capture_miniprogram_enabled", "articles_default_shareable",
@@ -318,7 +323,7 @@ struct ChatAmbientPolicy: Equatable {
             }
         }
         let listKeys = ["allow_sessions", "ambient_watch_titles", "ambient_exclude_titles", "self_names",
-                        "watch_dirs", "exclude_sessions"]
+                        "watch_dirs", "exclude_sessions", "local_archive_dirs"]
         for key in listKeys where decoded[key] != nil {
             guard decoded[key] is [String] else { return nil }
         }
@@ -338,6 +343,8 @@ struct ChatAmbientPolicy: Equatable {
         p.ocrCaptureAllLocalOnly = (decoded["ocr_capture_all_local_only"] ?? decoded["ocr_capture_all"]) as? Bool ?? false
         p.ambientNotifEnabled = (decoded["ambient_notif_enabled"] as? Bool) ?? true
         p.notifCaptureAllLocalOnly = (decoded["notif_capture_all_local_only"] ?? decoded["notif_capture_all"]) as? Bool ?? false
+        p.sidebarPreviewsEnabled = decoded["sidebar_previews_enabled"] as? Bool ?? false
+        p.notificationCatchupEnabled = decoded["notification_catchup_enabled"] as? Bool ?? false
         p.captureMomentsEnabled = (decoded["capture_moments_enabled"] as? Bool) ?? true
         p.captureArticlesEnabled = (decoded["capture_articles_enabled"] as? Bool) ?? true
         p.articlesDefaultShareable = (decoded["articles_default_shareable"] as? Bool) ?? false

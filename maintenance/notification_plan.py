@@ -95,10 +95,19 @@ class Existing:
     self_sent: bool
     actor: str
     banner: str | None
+    visible_recall_at: int | None
+
+    def may_have_recalled(self, at):
+        # A subsequent notification cannot be the message withdrawn by a
+        # system line that was already on screen. Keep a full minute for
+        # delayed delivery and clock skew. Unknown and edited evidence vetoes.
+        return self.recall and (
+            self.deleted or self.visible_recall_at is None or at <= self.visible_recall_at + 60_000
+        )
 
 
 class History:
-    def __init__(self, root: Path, db: sqlite3.Connection, notices, policy):
+    def __init__(self, root: Path, db: sqlite3.Connection, notices, policy, *, window_notices=None):
         self.aliases = policy["bindings"]
         self.identities = defaultdict(set)
         self.items = defaultdict(list)
@@ -113,10 +122,19 @@ class History:
         for notice in notices:
             if not notice.skip and not any(a <= notice.time < b for a, b in policy["windows"]):
                 self.deliveries[(notice.title, notice.body)].append(notice)
-        if not notices:
+            if source.RECALL.search(notice.body):
+                resolved = binding(notice, policy)
+                if resolved:
+                    self.recalled.add(resolved[0])
+                fk = source.restriction_key(notice.title)
+                if fk:
+                    self.recalled_folded.add(fk)
+        target = notices if window_notices is None else window_notices
+        if not target:
             return
-        start = min(x.time for x in notices) - HOUR
-        end = max(x.time for x in notices) + HOUR
+        pad = HOUR if window_notices is None else 2 * HOUR
+        start = min(x.time for x in target) - pad
+        end = max(x.time for x in target) + pad
         for s, name, grouped in db.execute("""
             SELECT DISTINCT json_extract(event_json,'$.context.session_id'),
                             json_extract(event_json,'$.context.session_name'),
@@ -136,7 +154,9 @@ class History:
         deleted = log.deleted_ids()
         for r in db.execute(
             """
-            SELECT id, t_start, source_id, kind, deleted, privacy_tier, body_text, actor, valid_until,
+            SELECT id, t_start, t_observed, source_id, kind, deleted, privacy_tier, body_text, actor, valid_until,
+                   json_extract(event_json,'$.context.capture_mode') AS mode,
+                   json_extract(event_json,'$.context.evidence_type') AS evidence,
                    json_extract(event_json,'$.context.session_id') AS session,
                    json_extract(event_json,'$.context.session_name') AS name,
                    json_extract(event_json,'$.context.recalled') AS recalled,
@@ -167,6 +187,7 @@ class History:
                 r["side"] == "self",
                 r["grouped"],
                 r["source_id"] if r["kind"] == "notification_message" else None,
+                r["kind"], r["mode"], r["evidence"], r["t_observed"],
             )
         # After a cold rebuild a withdrawn row can be absent from the active index.
         # Match only the relevant days in the immutable WeChat stream.
@@ -202,17 +223,11 @@ class History:
                     ctx.get("bubble_side") == "self",
                     ctx.get("is_group"),
                     entry["provenance"]["source_id"] if entry["kind"] == "notification_message" else None,
+                    entry["kind"], ctx.get("capture_mode"), ctx.get("evidence_type"), entry.get("t_observed"),
                 )
-        for notice in notices:
-            if source.RECALL.search(notice.body):
-                resolved = binding(notice, policy)
-                if resolved:
-                    self.recalled.add(resolved[0])
-                fk = source.restriction_key(notice.title)
-                if fk:
-                    self.recalled_folded.add(fk)
 
-    def add(self, at, sid, name, text, actor, deleted, recall, self_sent, group, banner):
+    def add(self, at, sid, name, text, actor, deleted, recall, self_sent, group, banner,
+            kind, mode, evidence, observed):
         session = canonical(sid, self.aliases)
         if group and session:
             self.groups.add(session)
@@ -224,6 +239,11 @@ class History:
             self_sent or actor == "self",
             actor or "",
             banner,
+            max(at, observed) if (
+                recall and kind == "visible_message" and mode == "apple_vision_ocr_native_app"
+                and evidence == "visible_screen" and source.RECALL.search(text or "")
+                and type(observed) is int and 0 < observed and abs(at - observed) < 60_000
+            ) else None,
         )
         if session:
             self.items[session].append(item)
@@ -278,6 +298,7 @@ class History:
         body = text if group else source.PREFIXES.sub("", notice.body).strip()
         tokens = {source.normalized(t) for t in (text, notice.body, body)}
         matches = []
+        recall_risk = False
         accounted = set()
         exact_entries = self.items.get(sid, []) + self.items.get(label, [])
         # A known outgoing message belongs to the owner, not to the notification's sender.
@@ -315,8 +336,11 @@ class History:
             delta = abs(item.at - notice.time)
             if delta > HOUR or item.self_sent:
                 continue
-            if item.recall or (item.deleted and delta <= 3000):
+            if item.deleted and delta <= 3000:
                 return "withdrawn", None
+            if item.recall:
+                recall_risk |= item.may_have_recalled(notice.time) or item.text in tokens
+                continue
             if (
                 group
                 and sender
@@ -345,6 +369,8 @@ class History:
                 matches.append(delta)
         if matches:
             return ("recorded" if min(matches) <= 3000 else "possible_duplicate"), None
+        if recall_risk:
+            return "withdrawn", None
         # Cover a deleted live banner even when the old body is no longer indexed.
         legacy_authors = {
             " ".join(a.translate(source.STRIP_DOT_CONFUSABLES).split())
@@ -398,11 +424,12 @@ def event(row, sid, name, actor, group, text):
     }
 
 
-def compare(root, db, settings, notices, counts):
-    history = History(root, db, notices, settings)
+def compare(root, db, settings, notices, counts, *, eligible_notices=None):
+    target = notices if eligible_notices is None else eligible_notices
+    history = History(root, db, notices, settings, window_notices=eligible_notices)
     summary = counts.copy()
     events = []
-    for row in notices:
+    for row in target:
         reason, candidate = history.classify(db, row, settings)
         summary[reason] += 1
         if candidate:

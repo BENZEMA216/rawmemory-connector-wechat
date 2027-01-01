@@ -2,13 +2,13 @@
   "schema_version": 2,
   "id": "rawmemory-connector-wechat",
   "name": "微信连接器 (社区插件)",
-  "version": "0.4.12",
+  "version": "0.4.13",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connector-wechat",
   "repository": "https://github.com/BENZEMA216/rawmemory-connector-wechat",
-  "description": "社区维护的 macOS 微信 4.x 伴随连接器：支持聊天（私聊/群聊）、朋友圈动态流、公众号内置长文滚动拼合、收藏与可选视频号/小程序；全部通过 Apple 官方 Vision OCR 与无障碍横幅 API 纯内存运行，零破库、零截图落盘。",
-  "disclaimer": "本插件为独立社区仓库维护的非官方辅助连接器，与腾讯 / 微信无任何官方关联。仅使用 macOS 官方 ScreenCaptureKit / Vision / Accessibility 接口处理用户当前可见内容，请勿用于任何违规用途。",
+  "description": "社区维护的 macOS 微信 4.x 伴随连接器：支持聊天（私聊/群聊）、朋友圈动态流、公众号内置长文滚动拼合、收藏与可选视频号/小程序；可选本机侧栏摘要和已送达的通知补采。截图仅在内存中处理，不读取微信聊天数据库。",
+  "disclaimer": "本插件为独立社区仓库维护的非官方辅助连接器，与腾讯 / 微信无任何官方关联。仅在授权范围内处理当前可见内容、系统保留的微信通知和指定的本地导出文件。",
   "source_namespace": "wechat",
   "icon": "chat",
   "default_privacy": "local_only",
@@ -80,6 +80,22 @@
       "default": false
     },
     {
+      "key": "sidebar_previews_enabled",
+      "type": "boolean",
+      "group": "仅本机补充",
+      "label": "可见会话列表摘要",
+      "description": "仅在个人全量模式及全会话收录开启时读取前台微信主窗口的未选中行。摘要单独标记，保留截断状态，不主动打开会话。",
+      "default": false
+    },
+    {
+      "key": "notification_catchup_enabled",
+      "type": "boolean",
+      "group": "仅本机补充",
+      "label": "补齐系统仍保留的微信通知",
+      "description": "需个人全量模式和全通知收录。启动、唤醒、通知恢复及运行期间核对近 7 天的普通文字，仅写入本机。系统可能限制通知记录的读取。",
+      "default": false
+    },
+    {
       "key": "capture_moments_enabled",
       "type": "boolean",
       "group": "朋友圈 / 公众号 / 多模块采集",
@@ -144,6 +160,14 @@
       "default": []
     },
     {
+      "key": "local_archive_dirs",
+      "type": "string_list",
+      "group": "仅本机补充",
+      "label": "仅本机导入目录",
+      "description": "只用于下方手动导入普通文字。请勿与普通收件箱目录重叠。",
+      "default": []
+    },
+    {
       "key": "watch_dirs",
       "type": "text",
       "group": "过滤与本地目录",
@@ -166,6 +190,17 @@
     "auto_start": false
   },
   "actions": [
+    {
+      "id": "local_archive",
+      "label": "导入普通文字（仅本机）",
+      "description": "只查找仅本机导入目录中的导出文件。跳过已入库、已删除、暂停时段和凭证内容。",
+      "command": [
+        "bin/wechat-connector-helper",
+        "--local-archive",
+        "--data-dir",
+        "{data_dir}"
+      ]
+    },
     {
       "id": "sync_inbox",
       "label": "扫描导入本地导出目录",

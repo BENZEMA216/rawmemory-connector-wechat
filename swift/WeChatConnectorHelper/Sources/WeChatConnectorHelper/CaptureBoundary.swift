@@ -332,6 +332,8 @@ final class DaemonHealthTracker: @unchecked Sendable {
         var lastDeliveryOkAtMs: Int64 = 0
         var consecutiveDeliveryFailures: Int = 0
         var lastErrorCode: String = ""
+        var supplements: [String: Int] = [:]
+        var supplementState: [String: String] = [:]
 
         func toJSONObject() -> [String: Any] {
             var obj: [String: Any] = [
@@ -378,6 +380,8 @@ final class DaemonHealthTracker: @unchecked Sendable {
                 "last_delivery_ok_at_ms": lastDeliveryOkAtMs,
                 "consecutive_delivery_failures": consecutiveDeliveryFailures,
             ]
+            for (key, value) in supplements { obj[key] = value }
+            for (key, value) in supplementState { obj[key] = value }
             for reason in HeaderMiss.allCases {
                 obj["ocr_header_" + reason.rawValue] = headerMisses[reason, default: 0]
             }
@@ -522,6 +526,19 @@ final class DaemonHealthTracker: @unchecked Sendable {
             state.ocrTitleRecoveredCandidates += recovered
             state.ocrSenderTrackedCandidates += tracked
         }
+    }
+
+    func recordSupplement(_ job: LocalSupplement.Job, _ result: SupplementResult) {
+        lock.withLock {
+            let key = job.rawValue + "_"
+            state.supplements[key + "runs", default: 0] += 1
+            state.supplements[key + "created", default: 0] += result.created
+            state.supplements[key + "skipped", default: 0] += result.skipped
+            if !result.ok { state.supplements[key + "failed", default: 0] += 1 }
+            state.supplements[key + "last_at_ms"] = Int(Self.nowMs())
+            state.supplementState[key + "status"] = result.status
+        }
+        schedulePersist()
     }
 
     func recordTitleHold() {

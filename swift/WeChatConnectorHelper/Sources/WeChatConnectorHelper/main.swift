@@ -5,7 +5,7 @@ import Darwin
 import Foundation
 
 /// Standalone headless macOS helper daemon for the community `rawmemory-connector-wechat` plugin.
-/// Runs completely outside Raw Memory.app and communicates strictly via localhost HTTP `/api/v2/events/batch`.
+/// Live events use loopback. Optional owner supplements use the local Hub runtime.
 @MainActor
 final class HelperDelegate: NSObject, NSApplicationDelegate {
     nonisolated static let defaultRefreshInterval: TimeInterval = 60.0
@@ -16,6 +16,7 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
     private let engine: EngineManager
     private let ocrSensor: NativeWeChatOCRSensor
     private let notifSensor: NativeWeChatNotifSensor
+    private let catchup = CatchupDriver()
     private let workspaceNotificationCenter: NotificationCenter
     private let distributedNotificationCenter: NotificationCenter
     private let refreshInterval: TimeInterval
@@ -125,6 +126,7 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         )
         if let logLine { fputs(logLine, stderr) }
         notifSensor.recheckAttachment()
+        catchup.refresh(root: dataDir, health: health)
         _ = ocrSensor.recoverStaleInFlightIfNeeded()
         if let front = NSWorkspace.shared.frontmostApplication {
             handleActivation(front)
@@ -180,6 +182,7 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
             isWeChatActive = false
             ocrSensor.stop()
             notifSensor.stop()
+            catchup.suspend()
             suspendRefreshTimer()
             return
         }
@@ -311,9 +314,9 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         installTerminationSignalHandlers()
         fputs("[wechat-connector] started\n", stderr)
         if startSensors {
+            notifSensor.start()
             refreshHealthAndSensors()
             Task { await engine.refreshKnownSessions() }
-            notifSensor.start()
         }
         installWorkspaceAndSessionObservers()
         syncRefreshTimerState()
@@ -356,6 +359,7 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         isWeChatActive = false
         ocrSensor.stop()
         notifSensor.stop()
+        catchup.suspend()
         if startSensors {
             health.flushSync()
         }
@@ -396,6 +400,19 @@ let dataDirPath = parseArg(
     "--data-dir",
     default: ProcessInfo.processInfo.environment["RAW_MEMORY_DATA_DIR"] ?? defaultData
 )
+if CommandLine.arguments.contains("--local-archive") {
+    let root = URL(fileURLWithPath: dataDirPath)
+    let result = LocalSupplement.perform(.archive, root: root) {
+        CaptureBoundary.sessionAvailable() && !CaptureBoundary.paused(in: root) && LocalSupplement.personalMode(root)
+    }
+    let summary: [String: Any] = ["ok": result.ok, "status": result.status,
+                                  "created": result.created, "skipped": result.skipped]
+    if let json = try? JSONSerialization.data(withJSONObject: summary) {
+        print(String(decoding: json, as: UTF8.self))
+    }
+    exit(result.ok ? 0 : 1)
+}
+
 let defaultState = URL(fileURLWithPath: dataDirPath)
     .appendingPathComponent("plugin_state/rawmemory-connector-wechat").path
 let stateDirPath = parseArg(

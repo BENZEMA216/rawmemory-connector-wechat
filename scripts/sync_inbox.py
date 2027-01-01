@@ -35,6 +35,8 @@ _BOOL_CONFIG_KEYS = (
     "ocr_capture_all_local_only",
     "ambient_notif_enabled",
     "notif_capture_all_local_only",
+    "sidebar_previews_enabled",
+    "notification_catchup_enabled",
     "enable_clipboard_bridge",
     "capture_moments_enabled",
     "capture_articles_enabled",
@@ -49,6 +51,7 @@ _LIST_CONFIG_KEYS = (
     "ambient_exclude_titles",
     "self_names",
     "watch_dirs",
+    "local_archive_dirs",
 )
 _DICT_CONFIG_KEYS = (
     "session_tiers",
@@ -67,6 +70,9 @@ def default_plugin_config() -> dict:
         "project_map": {},
         "self_names": [],
         "watch_dirs": [],
+        "local_archive_dirs": [],
+        "sidebar_previews_enabled": False,
+        "notification_catchup_enabled": False,
         "ambient_ocr_enabled": True,
         "ocr_capture_all_local_only": False,
         "ambient_notif_enabled": True,

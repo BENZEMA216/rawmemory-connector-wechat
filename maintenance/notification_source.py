@@ -1,4 +1,4 @@
-"""Local, manual input for the owner repair. No daemon or background reader."""
+"""Read-only local inputs shared by owner reconciliation and opt-in catch-up."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from context_hub.personal_mode import read_mode
 from context_hub.privacy import detect_secrets
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-from sync_inbox import load_plugin_config
+from sync_inbox import load_plugin_config, validate_plugin_config
 
 PLUGIN = "rawmemory-connector-wechat"
 NOTIFICATIONS = Path.home() / "Library/Group Containers/group.com.apple.usernoted/db2/db"
@@ -170,6 +170,12 @@ def normalized(s: str) -> str:
     return compact_mixed(" ".join(s.split())).lower()
 
 
+class GuardError(ValueError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 def local_file(path: Path):
     info = path.lstat()
     if (
@@ -179,7 +185,7 @@ def local_file(path: Path):
         or path.absolute() != path.resolve()
         or not capture_audit._local(path)
     ):
-        raise ValueError("Unsafe input")
+        raise GuardError("unsafe_file", "Unsafe input")
     return info
 
 
@@ -188,7 +194,7 @@ def guard_sqlite(path: Path) -> tuple:
     wal = Path(str(path) + "-wal")
     shm = Path(str(path) + "-shm")
     if os.path.lexists(str(path) + "-journal") or os.path.lexists(wal) != os.path.lexists(shm):
-        raise ValueError("Unstable database")
+        raise GuardError("unstable_db", "Unstable database")
     if os.path.lexists(wal):
         local_file(wal)
         local_file(shm)
@@ -196,53 +202,115 @@ def guard_sqlite(path: Path) -> tuple:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, False
 
 
+def _probe_readable(path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+            raise GuardError("unsafe_file", "Unsafe input")
+    finally:
+        os.close(fd)
+
+
 def strict_json(path: Path):
     def unique(pairs):
         if len(dict(pairs)) != len(pairs):
-            raise ValueError("Ambiguous settings")
+            raise GuardError("config_invalid", "Ambiguous settings")
         return dict(pairs)
+
+    def reject_constant(_token):
+        raise GuardError("config_invalid", "Malformed settings")
 
     local_file(path)
     raw, _ = read_regular_bytes_bounded(path, max_bytes=4 * 1024 * 1024)
-    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=reject_constant)
     if not isinstance(data, dict):
         raise TypeError("Malformed settings")
     return data
 
 
-def policy(root: Path) -> dict:
+def policy(root: Path, *, require_catchup: bool = False, require_sidebar: bool = False) -> dict:
     for leaf in ("privacy_pause.json", "privacy_pause_history.json", "inbox/chat/chat_allowlist.json"):
         if os.path.lexists(root / leaf):
             local_file(root / leaf)
     if not read_mode(root):
-        raise ValueError("Personal mode is off")
-    try:
-        legacy = _check_im(root)
-    except capture_audit._Blocked:
-        raise ValueError("Chat unavailable") from None
-    state = strict_json(root / "plugins/plugins_state.json")
+        raise GuardError("personal_mode_off", "Personal mode is off")
+    plugins_path = root / "plugins/plugins_state.json"
+    if require_catchup and not os.path.lexists(plugins_path):
+        raise GuardError("plugin_disabled", "Connector paused")
+    state = strict_json(plugins_path)
+    enabled_map = state.get("enabled", {})
+    desired_map = state.get("daemon_desired", {})
+    overrides_map = state.get("privacy_overrides", {})
     if (
-        state.get("enabled", {}).get(PLUGIN) is not True
-        or state.get("daemon_desired", {}).get(PLUGIN) is False
-        or state.get("privacy_overrides", {}).get(PLUGIN) not in (None, "shareable", "local_only")
+        not isinstance(enabled_map, dict)
+        or not isinstance(desired_map, dict)
+        or not isinstance(overrides_map, dict)
     ):
-        raise ValueError("Connector paused")
-    path = root / "plugin_configs" / (PLUGIN + ".json")
-    if not os.path.lexists(path):
-        path = root / "inbox/chat/chat_allowlist.json"
-    raw = strict_json(path)
-    cfg = load_plugin_config(root, migrate=False)
+        raise GuardError("config_invalid", "Malformed settings")
     if (
+        enabled_map.get(PLUGIN) is not True
+        or desired_map.get(PLUGIN) is False
+        or overrides_map.get(PLUGIN) not in (None, "shareable", "local_only")
+    ):
+        raise GuardError("plugin_disabled", "Connector paused")
+    canonical = root / "plugin_configs" / (PLUGIN + ".json")
+    if require_catchup:
+        if os.path.islink(canonical.parent):
+            raise GuardError("unsafe_file", "Unsafe input")
+        if not os.path.lexists(canonical):
+            raise GuardError("canonical_config_missing", "Catch-up requires canonical config")
+        path = canonical
+    else:
+        path = canonical
+        if not os.path.lexists(path):
+            path = root / "inbox/chat/chat_allowlist.json"
+    raw = strict_json(path)
+    if require_catchup:
+        if not validate_plugin_config(raw):
+            raise GuardError("config_invalid", "Malformed settings")
+        if "notification_catchup_enabled" in raw and type(raw["notification_catchup_enabled"]) is not bool:
+            raise GuardError("config_invalid", "Invalid catch-up setting")
+    cfg = load_plugin_config(root, migrate=False)
+    if require_catchup and (
+        raw.get("notification_catchup_enabled") is not True or cfg.get("notification_catchup_enabled") is not True
+    ):
+        raise GuardError("catchup_disabled", "Notification catch-up is disabled")
+    if require_sidebar:
+        if (not cfg.get("sidebar_previews_enabled") or raw.get("sidebar_previews_enabled") is not True
+                or not cfg.get("ambient_ocr_enabled") or not cfg.get("ocr_capture_all_local_only")
+                or not os.path.lexists(root / "plugin_configs" / (PLUGIN + ".json"))):
+            raise ValueError("Sidebar previews disabled")
+    elif (
         not cfg["ambient_notif_enabled"]
         or raw.get("ambient_notif_enabled") is not True
         or not cfg["notif_capture_all_local_only"]
     ):
-        raise ValueError("Broad notifications have not been enabled")
+        raise GuardError("broad_notifications_disabled", "Broad notifications have not been enabled")
+    try:
+        legacy = _check_im(root)
+    except capture_audit._Blocked:
+        try:
+            until, _ = pause_windows(root, read_only=True)
+        except (ValueError, TypeError, RecursionError):
+            raise GuardError("config_invalid", "Invalid pause file") from None
+        except OSError:
+            raise GuardError("chat_unavailable", "Chat unavailable") from None
+        if until > now_ms():
+            raise GuardError("paused", "Paused") from None
+        raise GuardError("chat_unavailable", "Chat unavailable") from None
     until, windows = pause_windows(root, read_only=True)
     if until > now_ms():
-        raise ValueError("Paused")
+        raise GuardError("paused", "Paused")
     excluded = set()
     for group in (legacy, raw):
+        if require_sidebar or require_catchup:
+            if group.get("default_allowed_tier") == "redacted":
+                raise GuardError("chat_unavailable", "Redacted scope")
+            for label, tier in group.get("session_tiers", {}).items():
+                if tier == "redacted":
+                    excluded.update(restriction_keys(label))
         for name in ("ambient_exclude_titles", "exclude_sessions"):
             if not isinstance(group.get(name, []), list):
                 raise TypeError("Invalid exclusions")
@@ -250,13 +318,17 @@ def policy(root: Path) -> dict:
                 if not isinstance(item, str):
                     raise TypeError("Invalid exclusion")
                 excluded.update(restriction_keys(item))
-    return {
+    result = {
         "bindings": cfg["session_aliases"],
         "names": cfg["session_display_names"],
         "excluded": sorted(excluded),
         "windows": windows,
-        "scope": digest([raw, legacy, state.get("privacy_overrides", {}).get(PLUGIN)]),
+        "scope": digest([raw, legacy, overrides_map.get(PLUGIN)]),
     }
+    if require_catchup:
+        result["notification_catchup_enabled"] = True
+        result["config_source"] = "canonical"
+    return result
 
 
 @dataclass(frozen=True, repr=False)
@@ -271,6 +343,10 @@ class Notice:
 def read_notifications() -> tuple[list[Notice], Counter]:
     path = NOTIFICATIONS
     before = guard_sqlite(path)
+    _probe_readable(path)
+    if before[-1]:
+        _probe_readable(Path(str(path) + "-wal"))
+        _probe_readable(Path(str(path) + "-shm"))
     uri = path.as_uri() + ("?mode=ro" if before[-1] else "?mode=ro&immutable=1")
     counts = Counter()
     entries = []
@@ -285,7 +361,7 @@ def read_notifications() -> tuple[list[Notice], Counter]:
             ).fetchone()[0]
             != 2
         ):
-            raise ValueError("Unexpected schema")
+            raise GuardError("source_schema", "Unexpected schema")
         # Scope in SQL before decoding. No inspection of other applications.
         for blob, when in db.execute("""
             SELECT CASE WHEN length(x.data) <= 1048576 THEN x.data END,x.delivered_date
@@ -329,7 +405,7 @@ def read_notifications() -> tuple[list[Notice], Counter]:
             ):
                 counts["unsupported"] += 1
     if guard_sqlite(path) != before:
-        raise ValueError("Notification database replaced")
+        raise GuardError("source_replaced", "Notification database replaced")
     occurrences = Counter(x.native for x in entries)
     return [replace(x, skip="ambiguous") if occurrences[x.native] > 1 else x for x in entries], counts
 

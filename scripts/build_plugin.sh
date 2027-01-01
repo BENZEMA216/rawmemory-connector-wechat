@@ -66,7 +66,12 @@ if any(marker in helper for marker in (b"/Users/", b"/private/tmp/", b"/Volumes/
     raise SystemExit("Helper still contains a build machine path")
 
 # Include only runtime files. A worktree can also contain private calibration fixtures.
-runtime_files = ["manifest.json", "README.md", "bin/wechat-connector-helper", "scripts/sync_inbox.py"]
+runtime_files = [
+    "manifest.json", "README.md", "bin/wechat-connector-helper", "scripts/sync_inbox.py",
+    "maintenance/notification_source.py", "maintenance/notification_plan.py",
+    "maintenance/restore_notifications.py", "maintenance/notification_catchup.py",
+    "maintenance/local_archive.py", "maintenance/sidebar_previews.py",
+]
 with zipfile.ZipFile(pkg_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     for rel in runtime_files:
         item = root / rel

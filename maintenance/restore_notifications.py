@@ -1,6 +1,6 @@
 """Manually reconcile retained WeChat notifications with a personal Raw Memory Hub.
 
-This is an owner maintenance tool, outside the plugin daemon and distribution.
+The owner CLI and the optional bounded catch-up share verification and undo.
 Run with the installed Hub Python. The default operation is read-only.
 """
 
@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import subprocess
 import sys
 from contextlib import closing
@@ -43,15 +44,38 @@ def _device():
     return hostname_device_id()
 
 
+class PartialApplyError(source.GuardError):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        created: int = 0,
+        receipt_written: bool = False,
+        cause: Exception | None = None,
+    ):
+        super().__init__(code, message)
+        self.created = created
+        self.receipt_written = receipt_written
+        self.cause = cause
+
+
 def _check_database(root):
-    if root.resolve() != root.absolute() or root.stat().st_uid != os.getuid():
-        raise ValueError("Unexpected data directory")
+    info = root.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or root.resolve() != root.absolute()
+        or info.st_uid != os.getuid()
+    ):
+        raise source.GuardError("hub_unsafe", "Unexpected data directory")
     return source.guard_sqlite(root / "hub.sqlite3")[:2]
 
 
-def _window(root, db, notices, inserted):
-    start = min((x.time for x in notices), default=0) - plan.HOUR
-    end = max((x.time for x in notices), default=0) + plan.HOUR
+def _window(root, db, notices, inserted, *, window_notices=None):
+    target = notices if window_notices is None else window_notices
+    pad = plan.HOUR if window_notices is None else 2 * plan.HOUR
+    start = min((x.time for x in target), default=0) - pad
+    end = max((x.time for x in target), default=0) + pad
     rows = db.execute(
         """
         SELECT id, source_id, revision, updated_at, deleted
@@ -73,16 +97,30 @@ def _window(root, db, notices, inserted):
     )
 
 
-def _prospect(root, db, device, issued):
-    settings = source.policy(root)
-    notices, counts = source.read_notifications()
-    summary, events = plan.compare(root, db, settings, notices, counts)
+def _prospect(
+    root,
+    db,
+    device,
+    issued,
+    *,
+    require_catchup=False,
+    notices=None,
+    counts=None,
+    eligible_notices=None,
+    max_events=None,
+):
+    settings = source.policy(root, require_catchup=require_catchup)
+    if notices is None or counts is None:
+        notices, counts = source.read_notifications()
+    summary, events = plan.compare(root, db, settings, notices, counts, eligible_notices=eligible_notices)
+    if max_events is not None:
+        events = events[:max_events]
     for item in events:
         item["device_id"] = device
-    snapshot = _window(root, db, notices, set())
+    snapshot = _window(root, db, notices, set(), window_notices=eligible_notices)
     stamp = source.digest([issued, _check_database(root), settings, events, snapshot])
-    if source.policy(root) != settings:
-        raise ValueError("Settings changed")
+    if source.policy(root, require_catchup=require_catchup) != settings:
+        raise source.GuardError("concurrent_change", "Settings changed")
     return {**summary, "plan": f"{issued}.{stamp}"}, events, settings, snapshot
 
 
@@ -93,7 +131,7 @@ def preview(root: Path):
         db.execute("BEGIN")
         result, _, _, _ = _prospect(root, db, _device(), now_ms())
     if original != _check_database(root):
-        raise ValueError("Database changed")
+        raise source.GuardError("hub_changed", "Database changed")
     return result
 
 
@@ -107,19 +145,92 @@ def _tag(token, item):
     return hmac.digest(bytes.fromhex(token), source.digest(data).encode(), "sha256").hex()
 
 
-def _save_receipt(path, token):
+def _save_receipt(path, token, *, require_private_dir=False):
     # Create before writing the first independent receipt. Partial runs remain reversible.
-    if path.parent.resolve() != path.parent.absolute() or path.parent.stat().st_uid != os.getuid():
-        raise ValueError("Unsafe receipt directory")
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_EXCL | os.O_CREAT, 0o600), "w") as handle:
+    parent_info = path.parent.lstat()
+    if (
+        not stat.S_ISDIR(parent_info.st_mode)
+        or path.parent.resolve() != path.parent.absolute()
+        or parent_info.st_uid != os.getuid()
+        or (require_private_dir and (parent_info.st_mode & 0o077))
+    ):
+        raise source.GuardError("receipt_dir_unsafe", "Unsafe receipt directory")
+    flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_EXCL | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+    with os.fdopen(os.open(path, flags, 0o600), "w") as handle:
         json.dump({"version": 1, "undo": token}, handle)
         handle.flush()
         os.fsync(handle.fileno())
 
 
-def _same_inputs(root, identity, settings):
-    if _check_database(root) != identity or source.policy(root) != settings:
-        raise ValueError("Permissions or database changed")
+def _same_inputs(root, identity, settings, *, require_catchup=False):
+    if _check_database(root) != identity:
+        raise source.GuardError("hub_changed", "Database changed")
+    if source.policy(root, require_catchup=require_catchup) != settings:
+        raise source.GuardError("concurrent_change", "Permissions changed")
+
+
+def _apply_events(
+    root: Path,
+    identity,
+    settings: dict,
+    events: list[dict],
+    snapshot: str,
+    receipt: Path,
+    *,
+    require_catchup: bool = False,
+    window_notices=None,
+    require_private_dir: bool = False,
+    cleanup_unused_receipt: bool = False,
+):
+    token = secrets.token_hex(32)
+    _save_receipt(receipt, token, require_private_dir=require_private_dir)
+    inserted = set()
+    attempted = False
+    try:
+        with closing(HubStore(root)) as store:
+            # One transaction per notice. A late pause or interruption cannot
+            # invalidate earlier L0 appends or leave the owner without an undo.
+            for item in events:
+                _same_inputs(root, identity, settings, require_catchup=require_catchup)
+                notices, _ = source.read_notifications()
+                with store.batch_write():
+                    _same_inputs(root, identity, settings, require_catchup=require_catchup)
+                    db = store._batch.conn
+                    if snapshot != _window(root, db, notices, inserted, window_notices=window_notices):
+                        raise source.GuardError("concurrent_change", "Recent history or notifications changed")
+                    identifier = item["provenance"]["source_id"]
+                    row = db.execute(
+                        "SELECT id FROM raw_events WHERE source='wechat' AND source_id=?", (identifier,)
+                    ).fetchone()
+                    if row:
+                        raise source.GuardError("concurrent_change", "Concurrent receipt")
+                    item["provenance"]["extra"] = {"owner_notification_repair": _tag(token, item)}
+                    attempted = True
+                    result = store.ingest_event(item)
+                    if result["status"] != "created":
+                        raise source.GuardError("concurrent_change", "Unexpected receipt")
+                    inserted.add(identifier)
+    except Exception as exc:
+        receipt_written = True
+        if cleanup_unused_receipt and not attempted:
+            try:
+                os.unlink(receipt)
+                receipt_written = False
+            except OSError:
+                receipt_written = True
+        if isinstance(exc, PartialApplyError):
+            raise
+        if require_catchup:
+            code = exc.code if isinstance(exc, source.GuardError) else "apply_interrupted"
+            raise PartialApplyError(
+                code,
+                str(exc),
+                created=len(inserted),
+                receipt_written=receipt_written,
+                cause=exc,
+            ) from exc
+        raise
+    return {"created": len(inserted)}
 
 
 def apply(root: Path, requested: str, receipt: Path):
@@ -136,32 +247,7 @@ def apply(root: Path, requested: str, receipt: Path):
         result, events, settings, snapshot = _prospect(root, db, device, issued)
     if not events or not hmac.compare_digest(requested, result["plan"]):
         raise ValueError("Refresh preview")
-    token = secrets.token_hex(32)
-    _save_receipt(receipt, token)
-    inserted = set()
-    with closing(HubStore(root)) as store:
-        # One transaction per notice. A late pause or interruption cannot
-        # invalidate earlier L0 appends or leave the owner without an undo.
-        for item in events:
-            _same_inputs(root, identity, settings)
-            notices, _ = source.read_notifications()
-            with store.batch_write():
-                _same_inputs(root, identity, settings)
-                db = store._batch.conn
-                if snapshot != _window(root, db, notices, inserted):
-                    raise ValueError("Recent history or notifications changed")
-                identifier = item["provenance"]["source_id"]
-                row = db.execute(
-                    "SELECT id FROM raw_events WHERE source='wechat' AND source_id=?", (identifier,)
-                ).fetchone()
-                if row:
-                    raise ValueError("Concurrent receipt")
-                item["provenance"]["extra"] = {"owner_notification_repair": _tag(token, item)}
-                result = store.ingest_event(item)
-                if result["status"] != "created":
-                    raise ValueError("Unexpected receipt")
-                inserted.add(identifier)
-    return {"created": len(inserted)}
+    return _apply_events(root, identity, settings, events, snapshot, receipt)
 
 
 def _cited(store, db, raw_id):
@@ -214,7 +300,7 @@ def undo(root: Path, receipt: Path, *, preview_only=False):
         or not isinstance(token, str)
         or not re.fullmatch("[0-9a-f]{64}", token)
     ):
-        raise ValueError("Invalid receipt")
+        raise source.GuardError("invalid_receipt", "Invalid receipt")
     identity = _check_database(root)
     with closing(HubStore(root, read_only=preview_only)) as store, store._tx(not preview_only) as db:
         overrides = store.raw_log.privacy_overrides()
@@ -247,7 +333,7 @@ def undo(root: Path, receipt: Path, *, preview_only=False):
             else:
                 ids.append(row["id"])
         if identity != _check_database(root):
-            raise ValueError("Database changed")
+            raise source.GuardError("hub_changed", "Database changed")
         if preview_only:
             return {"reversible": len(ids), "preserved": preserved}
         if ids:
@@ -255,7 +341,7 @@ def undo(root: Path, receipt: Path, *, preview_only=False):
                 db, ids, now=now_ms(), record_tombstones=True, record_replay_guards=True
             )
             if result["deleted"] != len(ids):
-                raise ValueError("Incomplete withdrawal")
+                raise source.GuardError("hub_error", "Incomplete withdrawal")
         return {"reverted": len(ids), "preserved": preserved}
 
 
