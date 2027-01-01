@@ -12,6 +12,7 @@ struct ChatHistory {
         let name: String
         let title: String
         let day: String
+        var pixelTitle = false
     }
     struct Anchor {
         let index: Int
@@ -43,12 +44,18 @@ struct ChatHistory {
                     box: row.firstBox, actor: actor), avatar: row.avatar, original: ChatReceipt(row)))
             }
         }
-        func matches(_ next: Page) -> [Int: Int] {
+        func alignedBubbles(_ next: Page) -> [Int: Int] {
             let pairs = ChatFrameOverlap.match(anchors.map(\.match), next.anchors.map(\.match))
             guard !pairs.isEmpty else { return [:] }
             for (i, j) in pairs {
                 if let a = anchors[i].avatar, let b = next.anchors[j].avatar, a != b { return [:] }
             }
+            return pairs
+        }
+
+        func matches(_ next: Page) -> [Int: Int] {
+            let pairs = alignedBubbles(next)
+            guard !pairs.isEmpty else { return [:] }
             // A changed OCR reading at an occupied spot can confirm surrounding
             // geometry. It must never be added as an extra message in a gap.
             let shifts = pairs.map { next.anchors[$1].match.box.midY - anchors[$0].match.box.midY }.sorted()
@@ -98,12 +105,18 @@ struct ChatHistory {
 
     /// Require at least two of the *same* original anchors throughout every
     /// step. Pairwise overlap alone permits a chain to drift to another chat.
-    func bridge(_ next: Page) -> [Int: Int]? {
-        var direct = page.matches(next)
+    func bridge(_ next: Page, forSender: Bool = false) -> [Int: Int]? {
+        // A sender correction uses only intact matched bubbles, with two
+        // confirmed titles and a second witness. Missing-message recovery
+        // also needs the unmatched slots clear of contradictory text.
+        func pairs(from frame: Page) -> [Int: Int] {
+            forSender && scope.window.canBridge ? frame.alignedBubbles(next) : frame.matches(next)
+        }
+        var direct = pairs(from: page)
         // Recheck both held frames. A partial bubble or conflicting avatar
         // in the first can have already scrolled away in the second.
         for frame in gap?.frames ?? [] {
-            let last = frame.page.matches(next)
+            let last = pairs(from: frame.page)
             direct = direct.filter { a, b in frame.carried[a].flatMap { last[$0] } == b }
         }
         // Short replies can follow a proved scroll, never establish it.
@@ -118,15 +131,20 @@ struct ChatHistory {
         let next = Page(chat)
         guard let carried = bridge(next) else { return false }
         var pending = gap?.rows ?? []
-        var seen = page.bodies.union(pending.map(\.bodyKey))
         let counts = Dictionary(grouping: chat.messages, by: \.bodyKey)
         for var row in chat.messages where row.safeToHold {
             let key = row.bodyKey
-            guard counts[key]?.count == 1, seen.insert(key).inserted else { continue }
+            guard counts[key]?.count == 1, !page.bodies.contains(key) else { continue }
             row.keepLocal()
             row.context["title_evidence"] = "confirmed_across_gap"
             row.context.removeValue(forKey: "previous_source_id")
-            pending.append(row)
+            if let i = pending.firstIndex(where: { $0.bodyKey == key }) {
+                // A second frame can show the same message completely.
+                // Use its own evidence, never borrow the clipped sender.
+                if pending[i].touchesBoundary && !row.touchesBoundary { pending[i] = row }
+            } else {
+                pending.append(row)
+            }
         }
         guard pending.count <= 12, pending.reduce(0, { $0 + $1.body.utf8.count }) <= 16_384 else { return false }
         gap = Gap(previous: gap?.latest, latest: HeldPage(page: next, carried: carried), rows: pending)
@@ -171,7 +189,8 @@ extension NativeWeChatOCRSensor {
               prior.scope.day == utcDayString(), prior.valid(at: uptime()) else { return .noHeader(miss) }
         let bounds = headerBounds(image, paneLeft: paneLeft)
         let top = 1 - Double(bounds.bodyStart) / Double(image.height)
-        let provisional = ChatHeader(label: prior.rawTitle, bodyTop: top, inferredSeparator: false)
+        let provisional = ChatHeader(label: prior.rawTitle, bodyTop: top,
+                                     inferredSeparator: prior.scope.pixelTitle)
         guard var chat = try readChat(image, paneLeft: paneLeft, inputFloor: inputFloor, window: proof.window,
                                       windowTitle: nativeTitle ?? proof.caption, policy: policy, header: provisional,
                                       pendingEpisode: prior.episode) else { return .noHeader(miss) }
@@ -200,19 +219,32 @@ extension NativeWeChatOCRSensor {
 
     func prepareChat(_ input: VisibleChat, proof: ChatWindowProof, policy: ChatAmbientPolicy,
                      header: ChatHeader) -> SurfaceCaptureOutcome {
-        guard input.isGroup, !header.inferredSeparator, input.tier != "redacted",
+        // A verified backslash or middle dot is usable locally. It still
+        // needs a separate window witness and cannot grant sharing.
+        let verified = !header.inferredSeparator ||
+            (proof.canBridge && (proof.caption != nil || input.tier == "local_only"))
+        guard input.isGroup, verified, input.tier != "redacted",
               input.messages.count <= 64, !input.messages.contains(where: \.recalled),
               let stamp = ChatControlStamp(in: engine.dataDir) else {
             return .produced(label: input.name, events: input.batch.1, commit: { [weak self] in self?.chatHistory = nil })
         }
         let scope = ChatHistory.Scope(window: proof, policy: policy, controls: stamp, sid: input.sid, name: input.name,
-            title: ChatAmbientPolicy.displayTitle(header.label), day: utcDayString())
+            title: ChatAmbientPolicy.displayTitle(header.label), day: utcDayString(),
+            pixelTitle: header.inferredSeparator)
         let now = uptime()
         var chat = input
         var next = ChatHistory.Page(chat)
-        if let prior = stateLock.withLock({ chatHistory }), prior.scope == scope, prior.valid(at: now) {
-            prior.reconcileSenders(in: &chat, next: &next)
-            prior.recover(into: &chat, next: next)
+        if let prior = stateLock.withLock({ chatHistory }), prior.valid(at: now) {
+            if prior.scope == scope {
+                prior.reconcileSenders(in: &chat, next: &next)
+                prior.recover(into: &chat, next: next)
+            } else if prior.gap != nil && prior.scope.window == proof {
+                // The header changed under a stationary selection during a
+                // gap. A direct read is still valid, but it cannot carry the
+                // prior gap or become proof for another uncertain frame.
+                return .produced(label: input.name, events: input.batch.1,
+                                 commit: { [weak self] in self?.chatHistory = nil })
+            }
         }
         let history = ChatHistory(scope: scope, rawTitle: header.label, episode: input.episode, page: next, lastClear: now)
         return .produced(label: chat.name, events: chat.batch.1, commit: { [weak self] in

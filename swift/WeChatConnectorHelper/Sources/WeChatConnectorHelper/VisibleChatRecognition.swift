@@ -268,7 +268,7 @@ extension NativeWeChatOCRSensor {
             // A tile can look like a large one-letter nickname on a light canvas.
             // Verify the actual tile before letting OCR fragments join the label.
             let possibleCaptions = obsSurfaces.lazy.filter { $0 == .canvas }.prefix(2).count
-            if (groupFromTitle || possibleCaptions == 2) && tier != "redacted" && !unconfirmedSeparator {
+            if (groupFromTitle || possibleCaptions == 2) && tier != "redacted" {
                 for i in chatObs.indices.lazy.filter({ obsSurfaces[$0].isPeerBubble }).prefix(24) {
                     let ob = chatObs[i]
                     let box = CGRect(x: ob.x, y: ob.y, width: ob.w, height: ob.h)
@@ -917,7 +917,7 @@ extension NativeWeChatOCRSensor {
             let plain = (b.surface.isPeerBubble || b.isGreen) && !b.hasQuotePill && content["url"] == nil &&
                 ctx["is_reply"] == nil && ctx["attachments"] == nil && !b.recalled
             var avatar: PeerAvatar?
-            if isGroup, tier != "redacted", !unconfirmedSeparator, plain, b.mayTrack, b.side == "peer", let rgba {
+            if isGroup, tier != "redacted", plain, b.mayTrack, b.side == "peer", let rgba {
                 // The first line may have become wider after horizontal
                 // merging, or only the captions may have proved a group.
                 avatar = avatars.first { $0.line == b.firstBox }?.value

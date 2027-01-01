@@ -17,7 +17,7 @@ struct ContinuityProbe {
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
         let endpoint = LocalHub.endpoint(CommandLine.arguments[2])!
         let action = CommandLine.arguments[3]
-        let room = "Marble Studio"
+        let room = action == "separator" ? #"H\tPlan-读书室"# : "Marble Studio"
         let lines = action == "single" ? ["First sample ready"] :
             ["First sample ready", "Second draft checked", "Third review tomorrow"]
         var policy = ChatAmbientPolicy(ocrCaptureAllLocalOnly: true)
@@ -55,6 +55,14 @@ struct ContinuityProbe {
             let actual = action != "revisit" && action != "existing"
             require(health.snapshot().ocrSenderUpdates == (actual ? 1 : 0))
             require(health.snapshot().ocrSenderTrackedCandidates >= 1)
+        case "separator":
+            let two = Array(lines.prefix(2))
+            require(try await submit(renderChatFixture(two, header: room, hide: 0)) == 2)
+            require(try await submit(renderChatFixture(lines, header: nil, offset: -20, hide: 0)) == 0)
+            require(try await submit(renderChatFixture(two, header: room, offset: -34)) == 1)
+            require(health.snapshot().ocrTitleHeld == 1)
+            require(health.snapshot().ocrTitleRecoveredCandidates == 1)
+            require(health.snapshot().ocrSenderUpdates == 1)
         case "title", "switch":
             let clear = try renderChatFixture(Array(lines.prefix(2)), header: room)
             let lost = try renderChatFixture(lines, header: nil)

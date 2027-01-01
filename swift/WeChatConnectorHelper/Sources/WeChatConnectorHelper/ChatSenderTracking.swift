@@ -31,7 +31,7 @@ extension ChatHistory {
     /// witness, a single unique bubble can stay attached to its own receipt.
     /// This path is never available to bridge a missing title.
     private func senderPairs(_ next: Page) -> [Int: Int]? {
-        if let pairs = bridge(next) { return pairs }
+        if let pairs = bridge(next, forSender: true) { return pairs }
         guard gap == nil, scope.window.canBridge, page.hasOneCompleteRow, next.hasOneCompleteRow,
               let a = page.anchors.first, let b = next.anchors.first,
               a.distinctive, b.distinctive, a.match.side == "peer", a.match.key == b.match.key,

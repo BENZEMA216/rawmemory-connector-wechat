@@ -111,6 +111,17 @@ def verify(root: Path, binary: Path) -> None:
                 if action == "existing":
                     assert len(deliveries) == 1 and replies[0]["existing"] == 3
                     assert any(r["actor"] == "peer" for r in store.list_raw(agent=False, sources=["wechat"]))
+                if action == "separator":
+                    assert len(replies) == 3 and replies[-1]["updated"] == 1
+                    assert [len(batch) for batch in deliveries] == [2, 1, 1]
+                    assert all(ev["privacy"]["tier"] == "local_only" and ev["privacy"]["locked"]
+                               for batch in deliveries for ev in batch)
+                    assert all(ev["context"]["session_id"] == deliveries[0][0]["context"]["session_id"]
+                               for batch in deliveries for ev in batch)
+                    assert not store.list_raw(agent=True, sources=["wechat"])
+                    rid = update_check()
+                    store.rebuild_from_l0()
+                    assert update_check() == rid and not store.list_raw(agent=True, sources=["wechat"])
                 if action == "title":
                     assert len(deliveries) == 2 and [len(b) for b in deliveries] == [2, 1]
                     saved, = [e for e in store.list_raw(agent=False, sources=["wechat"])
@@ -127,7 +138,7 @@ def verify(root: Path, binary: Path) -> None:
         print(f"{action} OK", flush=True)
 
     for action in ("withdraw", "pause", "name", "retry", "existing", "title", "switch",
-                   "priorBanner", "priorBubble", "busyInitial", "mixedRetry", "single"):
+                   "priorBanner", "priorBubble", "busyInitial", "mixedRetry", "single", "separator"):
         scene(action)
 
 

@@ -522,4 +522,99 @@ final class ChatContinuityTests: XCTestCase {
         XCTAssertNil(result)
         XCTAssertEqual(checks, 1, "Should reject before EngineManager is invoked")
     }
+
+    func testPixelConfirmedSeparatorCanMaintainLocalIdentityButCannotGrantSharing() async throws {
+        for name in [#"H\tPlan-读书室"#, "Alpha · Beta"] {
+            reader.interrupt()
+            let sid = ChatAmbientPolicy.canonicalSessionID(for: name)
+            policy.allowSessions = [sid]
+            let two = Array(lines.prefix(2))
+            let clear = try renderChatFixture(two, header: name, hide: 0)
+            let head = try XCTUnwrap(reader.readChatHeader(clear, paneLeft: 0.28))
+            XCTAssertTrue(head.inferredSeparator)
+            let first = try commit(routed(clear))
+            XCTAssertEqual(first.count, 2)
+            XCTAssertTrue(first.allSatisfy { ($0["privacy"] as? Event)?["tier"] as? String == "local_only" })
+            XCTAssertTrue(reader.chatHistory?.page.anchors.first?.avatar != nil)
+            try await acceptGap(renderChatFixture(lines, header: nil, offset: -20, hide: 0))
+            let next = try commit(routed(renderChatFixture(two, header: name, offset: -34)))
+            XCTAssertEqual(next.count, 3)
+            let changed = try XCTUnwrap(next.first { text($0) == lines[0] })
+            XCTAssertEqual((changed["context"] as? Event)?["sender_evidence"] as? String, "later_label")
+            XCTAssertTrue(next.allSatisfy { ($0["privacy"] as? Event)?["tier"] as? String == "local_only" })
+            XCTAssertTrue(next.allSatisfy { ($0["privacy"] as? Event)?["locked"] as? Bool == true })
+        }
+    }
+
+    func testPixelConfirmedTitleCannotBridgeWithoutSecondWitnessOrIntoPlainRoom() async throws {
+        let dotted = "Alpha · Beta"
+        let two = Array(lines.prefix(2))
+        let noWitness = try renderChatFixture(two, header: dotted, selected: "")
+        _ = try commit(routed(noWitness))
+        XCTAssertNil(reader.chatHistory)
+        reader.interrupt()
+        _ = try commit(routed(renderChatFixture(two, header: dotted)))
+        try await acceptGap(renderChatFixture(lines, header: nil))
+        let normal = try commit(routed(renderChatFixture(two, header: "AlphaBeta")))
+        XCTAssertEqual(normal.map(text), two)
+        reader.interrupt()
+        policy.workbenchExclusions = [ChatAmbientPolicy.canonicalSessionID(for: dotted)]
+        let rejected = try routed(renderChatFixture(lines, header: dotted))
+        if case .produced = rejected { XCTFail("An excluded conversation generated a delivery") }
+        XCTAssertNil(reader.chatHistory)
+    }
+
+    func testSecondClearObservationSupersedesBoundaryButNeverTheReverse() throws {
+        let two = Array(lines.prefix(2))
+        let view = try renderChatFixture(two, header: room)
+        _ = try commit(routed(view))
+        let confirmed = try XCTUnwrap(reader.chatHistory)
+        let full = try XCTUnwrap(reader.readChat(renderChatFixture(lines, header: room), paneLeft: 0.28, inputFloor: 0.2,
+                                                window: 8, windowTitle: nil, policy: policy, header: nil))
+        var boundary = full
+        boundary.messages[2].touchesBoundary = true
+        for (first, second) in [(boundary, full), (full, boundary), (boundary, boundary)] {
+            var live = confirmed
+            XCTAssertTrue(live.hold(first))
+            XCTAssertTrue(live.hold(second))
+            var restored = full
+            restored.messages.removeLast()
+            live.recover(into: &restored, next: .init(restored))
+            let complete = !first.messages[2].touchesBoundary || !second.messages[2].touchesBoundary
+            XCTAssertEqual(restored.messages.filter { $0.body == lines[2] }.count, complete ? 1 : 0)
+        }
+    }
+
+    func testUnrelatedMultilineLinkCannotReissueAGroupMemberUnderANewID() throws {
+        policy.allowSessions = [ChatAmbientPolicy.canonicalSessionID(for: room)]
+        let masked = try renderChatFixture(lines, header: room, hide: 0)
+        let shown = try renderChatFixture(lines, header: room, offset: 20)
+        func read(_ img: CGImage, clipped: Bool) throws -> VisibleChat {
+            var chat = try XCTUnwrap(reader.readChat(img, paneLeft: 0.28, inputFloor: 0.2, window: 8,
+                                                   windowTitle: nil, policy: policy, header: nil))
+            chat.protectUnresolved()
+            var item = chat.messages[2].event
+            item["content"] = ["text": clipped ? "Review the guide" : "Review the guide\nhttps://example.invalid/guide"]
+            let box = CGRect(x: 0.38, y: clipped ? 0.218 : 0.2305, width: 0.18, height: 0.024)
+            chat.messages.append(.init(event: item, firstBox: box, plain: clipped, avatar: nil,
+                                      fullBox: clipped ? box : box.union(box.offsetBy(dx: 0, dy: -0.034)),
+                                      touchesBoundary: clipped))
+            return chat
+        }
+        let proof = ChatWindowProof(masked, window: 8, paneLeft: 0.28, inputFloor: 0.2, nativeTitle: nil)
+        let header = try XCTUnwrap(reader.readChatHeader(masked, paneLeft: 0.28))
+        let initial = try commit(reader.prepareChat(read(masked, clipped: false), proof: proof, policy: policy, header: header))
+        var held = try XCTUnwrap(reader.chatHistory)
+        XCTAssertTrue(try held.hold(read(masked, clipped: false)))
+        var afterGap = try read(shown, clipped: true)
+        var restored = ChatHistory.Page(afterGap)
+        XCTAssertNil(held.bridge(restored), "A conflicting missing line still blocks title-based recovery")
+        held.reconcileSenders(in: &afterGap, next: &restored)
+        XCTAssertEqual(afterGap.messages[0].context["sender_evidence"] as? String, "later_label")
+        let next = try commit(reader.prepareChat(read(shown, clipped: true), proof: proof, policy: policy, header: header))
+        XCTAssertEqual((next[0]["context"] as? Event)?["sender_evidence"] as? String, "later_label")
+        XCTAssertEqual((initial[0]["provenance"] as? Event)?["source_id"] as? String,
+                       (next[0]["provenance"] as? Event)?["source_id"] as? String)
+        XCTAssertEqual((next[0]["privacy"] as? Event)?["tier"] as? String, "local_only")
+    }
 }
