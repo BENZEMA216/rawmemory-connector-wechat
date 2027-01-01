@@ -107,19 +107,22 @@ extension NativeWeChatOCRSensor {
 
     private func headerTiles(width: Int, ink: HeaderInkProfile) -> [Range<Int>] {
         guard width > 1280 else { return [0..<width] }
-        let tileW = 1200
-        if ink.maxX + 80 <= tileW { return [0..<tileW] }
-        let step = 1040
+        // Keep every connected run of title ink in a single read. Overlapping
+        // OCR boxes can represent different pieces of one name, so deduplicating
+        // them by box area can silently remove an entire suffix. A sparse header
+        // can still be split, but only through a wide band of empty columns.
         var tiles: [Range<Int>] = []
         var start = 0
-        while start < width {
-            let end = min(width, start + tileW)
-            let range = start..<end
-            if ink.columnHasInk[range].contains(true) {
-                tiles.append(range)
+        while start <= ink.maxX {
+            var end = min(width, start + 1200)
+            while end < width {
+                let gap = (end - 80)..<min(width, end + 80)
+                guard let next = ink.columnHasInk[gap].lastIndex(of: true) else { break }
+                end = min(width, next + 81)
             }
-            if end == width { break }
-            start += step
+            tiles.append(start..<end)
+            guard end < width, let nextInk = ink.columnHasInk[end...].firstIndex(of: true) else { break }
+            start = max(end, nextInk - 80)
         }
         return tiles
     }
@@ -165,6 +168,9 @@ extension NativeWeChatOCRSensor {
                 input = tileImg
             }
             let rawObs = try runVisionOCR(on: input, probeGreen: false)
+            // Do not authorize just the first tile if a separate ink region
+            // couldn't be read. A padded retry must cover the same regions.
+            if tiles.count > 1 && rawObs.isEmpty { return [] }
             let tileW = Double(range.count)
             for ob in rawObs {
                 let localX: Double
@@ -195,20 +201,7 @@ extension NativeWeChatOCRSensor {
                     confidence: ob.confidence,
                     isGreen: false
                 )
-                if tiles.count > 1, let dupIdx = merged.firstIndex(where: { existing in
-                    let xOv = min(existing.x + existing.w, candidate.x + candidate.w) - max(existing.x, candidate.x)
-                    let yOv = min(existing.y + existing.h, candidate.y + candidate.h) - max(existing.y, candidate.y)
-                    return xOv > 0.6 * min(existing.w, candidate.w) && yOv > 0.5 * min(existing.h, candidate.h)
-                }) {
-                    let existing = merged[dupIdx]
-                    if candidate.confidence > existing.confidence
-                        || (candidate.confidence == existing.confidence && candidate.w > existing.w)
-                    {
-                        merged[dupIdx] = candidate
-                    }
-                } else {
-                    merged.append(candidate)
-                }
+                merged.append(candidate)
             }
         }
         return merged
@@ -219,6 +212,34 @@ extension NativeWeChatOCRSensor {
         return String(text[range].unicodeScalars.filter { CharacterSet.decimalDigits.contains($0) })
     }
 
+    /// In detached windows Vision sometimes joins a window button to the first
+    /// word. Move the left crop only after verifying three aligned, regularly
+    /// spaced macOS buttons. Never strip dots from recognized title text.
+    private func windowButtonEnd(_ image: CGImage) -> Double {
+        guard image.width >= 180, image.height >= 96,
+              let band = image.cropping(to: CGRect(x: 0, y: 0, width: 180, height: 96)),
+              let pixels = RGBABuffer(cgImage: band) else { return 0 }
+        for y in stride(from: 20, through: 76, by: 4) {
+            var spans = Array(repeating: [Int](), count: 3)
+            for x in 6..<pixels.width {
+                let i = 4 * (y * pixels.width + x)
+                let r = pixels.bytes[i], g = pixels.bytes[i + 1], b = pixels.bytes[i + 2]
+                if r > 190 && g < 145 && b < 145 { spans[0].append(x) }
+                if r > 190 && g >= 145 && b < 120 { spans[1].append(x) }
+                if r < 130 && g > 145 && b < 135 { spans[2].append(x) }
+            }
+            guard spans.allSatisfy({ span in
+                guard let first = span.first, let last = span.last else { return false }
+                return (18...28).contains(span.count) && last - first <= 28
+            }) else { continue }
+            let x = spans.map { $0[$0.count / 2] }
+            guard x[0] < 62, (32...48).contains(x[1] - x[0]),
+                  abs((x[1] - x[0]) - (x[2] - x[1])) <= 3 else { continue }
+            return Double(x[2] + 15)
+        }
+        return 0
+    }
+
     /// Use one title observation for both surface classification and session routing.
     func readChatHeader(_ image: CGImage, paneLeft: Double) throws -> ChatHeader? {
         try inspectChatHeader(image, paneLeft: paneLeft).header
@@ -227,7 +248,8 @@ extension NativeWeChatOCRSensor {
     /// Distinguish empty crops and rejected text without logging either title or image.
     func inspectChatHeader(_ image: CGImage, paneLeft: Double) throws -> (header: ChatHeader?, sawText: Bool) {
         let bounds = headerBounds(image, paneLeft: paneLeft)
-        let cropX = ceil(Double(image.width) * paneLeft)
+        let sidebarless = paneLeft <= 0.03
+        let cropX = max(ceil(Double(image.width) * paneLeft), sidebarless ? windowButtonEnd(image) : 0)
         let paneW = floor(Double(image.width) - cropX)
         let rightReserve = min(paneW * 0.24, max(88.0, paneW * 0.10))
         let cropW = floor(paneW - rightReserve)
@@ -236,7 +258,6 @@ extension NativeWeChatOCRSensor {
         guard let cropped = image.cropping(to: rect),
               let ink = inspectHeaderInk(cropped) else { return (nil, false) }
         let tiles = headerTiles(width: cropped.width, ink: ink)
-        let sidebarless = paneLeft <= 0.03
         let bodyTop = 1 - Double(bounds.bodyStart) / Double(image.height)
 
         func evaluate(_ obs: [ObsItem], minLongConfidence: Float) -> String? {

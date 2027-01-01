@@ -27,10 +27,13 @@ extension NativeWeChatOCRSensor {
         ctx.draw(strip, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
 
         // A main window's dark icon rail produces a large luma drop near the far-left edge.
-        let probeRow = min(sampleH - 4, 48)
-        let leftLuma = Int(pixels[probeRow * sampleW + 4])
-        let rightLuma = Int(pixels[probeRow * sampleW + sampleW - 8])
-        guard abs(leftLuma - rightLuma) <= 12 else { return false }
+        // Use the median edge color. A close button or toolbar icon can
+        // cover a single sample and look like a sidebar in a detached window.
+        func edgeLuma(_ column: Int) -> Int {
+            let rows = [10, 24, 40, 56, 72, 88, 104]
+            return Int(rows.map { pixels[$0 * sampleW + column] }.sorted()[rows.count / 2])
+        }
+        guard abs(edgeLuma(4) - edgeLuma(sampleW - 8)) <= 12 else { return false }
 
         let maxRow = min(184, sampleH - 4)
         for row in 72...maxRow {
