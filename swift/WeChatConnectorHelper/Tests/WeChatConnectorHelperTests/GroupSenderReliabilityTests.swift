@@ -1028,6 +1028,42 @@ final class GroupSenderReliabilityTests: XCTestCase {
     }
 
     // 10. Names hidden (group nicknames OFF): short consecutive peer messages must never be swallowed as sender labels
+    func testTwoVisibleSendersWhenTheHeaderOmitsTheCount() throws {
+        // With no count in either title, two independent label/bubble pairs
+        // establish a group. Never fold those names into the messages.
+        for (i, theme) in [Theme.lightWeChat4, .darkWeChat4].enumerated() {
+            let img = try renderGroupWindow(title: "PAPER WORKSHOP", theme: theme, labels: [
+                RenderedLabel(text: "Amber", yTopFromTop: 208),
+                RenderedLabel(text: "Beryl", yTopFromTop: 415)
+            ], bubbles: [
+                RenderedBubble(side: "peer", lines: ["Blue paper"], yTopFromTop: 246, width: 310),
+                RenderedBubble(side: "peer", lines: ["White paper"], yTopFromTop: 453, width: 310),
+                RenderedBubble(side: "peer", lines: ["Green paper"], yTopFromTop: 662, width: 310)
+            ])
+            let (name, events) = try XCTUnwrap(recognizeAuto(img, window: UInt32(740 + i)))
+            XCTAssertEqual(name, "PAPER WORKSHOP")
+            XCTAssertEqual(events.compactMap { $0["actor"] as? String }, ["Amber", "Beryl", "peer"])
+            XCTAssertEqual(events.compactMap { ($0["content"] as? [String: Any])?["text"] as? String },
+                           ["Blue paper", "White paper", "Green paper"])
+            XCTAssertTrue(events.allSatisfy { ($0["context"] as? [String: Any])?["is_group"] as? Bool == true })
+        }
+    }
+
+    func testDirectChatCannotBeChangedToGroupByShortMessagesOrSingleCaption() throws {
+        for labels in [[], [RenderedLabel(text: "Detail", yTopFromTop: 208)],
+                       [RenderedLabel(text: "Detail", yTopFromTop: 208),
+                        RenderedLabel(text: "Detail", yTopFromTop: 415)]] {
+            let img = try renderGroupWindow(title: "AMBER", labels: labels, bubbles: [
+                RenderedBubble(side: "peer", lines: ["Blue"], yTopFromTop: 246, width: 150),
+                RenderedBubble(side: "peer", lines: ["Green"], yTopFromTop: 453, width: 150)
+            ])
+            let (_, events) = try XCTUnwrap(recognizeAuto(img, window: UInt32(745 + labels.count)))
+            XCTAssertFalse(events.isEmpty)
+            XCTAssertTrue(events.allSatisfy { ($0["context"] as? [String: Any])?["is_group"] as? Bool == false })
+            XCTAssertTrue(events.allSatisfy { $0["actor"] as? String == "AMBER" })
+        }
+    }
+
     func testGroupNamesHiddenNeverSwallowsShortPeerMessages() throws {
         // Vision test (Dark mode) with 4 short consecutive unlabelled peer messages
         let darkImg = try renderGroupWindow(
