@@ -115,7 +115,7 @@ def digest(value) -> str:
 
 def chat_title(s: str) -> tuple[str, bool]:
     clean = unicodedata.normalize("NFKC", s).translate(ICONS)
-    name, count = re.subn(r"\s*\(\d+\)$", "", " ".join(clean.split()))
+    name, count = re.subn(r"\s*\(\s*\d+\s*\)$", "", " ".join(clean.split()))
     return name, bool(count)
 
 
@@ -125,7 +125,7 @@ def display(s: str) -> str:
 
 def incoming_actor(name: str) -> str:
     marker = unicodedata.normalize("NFKC", name.replace("\u200c", "").replace("\u200d", ""))
-    return "peer" if marker.strip().lower() in {"", "self", "我"} else name
+    return "peer" if marker.strip().lower() in {"", "self", "peer", "我"} else name
 
 
 def key(s: str) -> str:

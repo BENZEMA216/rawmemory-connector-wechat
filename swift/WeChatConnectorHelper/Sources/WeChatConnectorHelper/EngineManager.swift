@@ -45,7 +45,7 @@ struct ChatAmbientPolicy: Equatable {
         var s = raw.precomposedStringWithCompatibilityMapping
         s = s.unicodeScalars.filter { !iconArtifactGlyphs.contains($0) }.map(String.init).joined()
         s = WeChatText.singleLine(s)
-        if let range = s.range(of: #"\s*[（(]\d+[）)]$"#, options: .regularExpression) {
+        if let range = s.range(of: #"\s*[（(]\s*\d+\s*[）)]$"#, options: .regularExpression) {
             s.removeSubrange(range)
             return (s, true)
         }
