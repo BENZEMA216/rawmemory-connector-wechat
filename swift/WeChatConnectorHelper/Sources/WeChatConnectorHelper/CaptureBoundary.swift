@@ -315,6 +315,7 @@ final class DaemonHealthTracker: @unchecked Sendable {
         var ocrUnchanged = 0
         var ocrNoCandidates = 0
         var ocrNoHeader = 0, ocrHeaderTextRejected = 0, ocrNoBody = 0, ocrNoWindow = 0
+        var headerMisses: [HeaderMiss: Int] = [:]
         var ocrSelfCandidates = 0, ocrGroupPeerCandidates = 0, ocrGroupSenderUnknown = 0
         var ocrDuplicate = 0, notifDuplicate = 0
         var ocrReadErrors = 0
@@ -371,6 +372,9 @@ final class DaemonHealthTracker: @unchecked Sendable {
                 "last_delivery_ok_at_ms": lastDeliveryOkAtMs,
                 "consecutive_delivery_failures": consecutiveDeliveryFailures,
             ]
+            for reason in HeaderMiss.allCases {
+                obj["ocr_header_" + reason.rawValue] = headerMisses[reason, default: 0]
+            }
             if !lastErrorCode.isEmpty {
                 obj["last_error_code"] = lastErrorCode
             }
@@ -470,15 +474,16 @@ final class DaemonHealthTracker: @unchecked Sendable {
     }
 
     enum Channel { case ocr, notification }
-    enum ReadOutcome { case unchanged, noCandidates, noHeader, rejectedHeaderText, noBody, noWindow, error }
+    enum ReadOutcome { case unchanged, noCandidates, noHeader, headerMiss(HeaderMiss), noBody, noWindow, error }
 
     func recordRead(_ outcome: ReadOutcome) {
         lock.withLock {
             switch outcome {
             case .unchanged: state.ocrUnchanged += 1
             case .noCandidates: state.ocrNoCandidates += 1
-            case .rejectedHeaderText:
-                state.ocrHeaderTextRejected += 1
+            case .headerMiss(let miss):
+                state.headerMisses[miss, default: 0] += 1
+                if miss.sawText { state.ocrHeaderTextRejected += 1 }
                 fallthrough
             case .noHeader:
                 state.ocrNoCandidates += 1

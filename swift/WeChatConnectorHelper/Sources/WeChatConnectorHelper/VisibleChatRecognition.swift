@@ -26,7 +26,8 @@ extension NativeWeChatOCRSensor {
         if obs.isEmpty, let rgba { obs = try retryWideBody(rgba) }
         return buildEvents(observations: obs, paneLeft: paneLeft, overrideTitle: rawTitle, policy: policy,
                            window: window, inputFloor: inputFloor, headerBottom: header.bodyTop,
-                           rgba: rgba, groupHint: groupHint)
+                           rgba: rgba, groupHint: groupHint,
+                           unconfirmedSeparator: header.inferredSeparator && cleanWindowTitle == nil)
     }
 
     /// Vision can downsample 5K/6K windows until even a sharp label vanishes. On
@@ -34,7 +35,9 @@ extension NativeWeChatOCRSensor {
     /// Keep complete lines, assign the overlap by midpoint, and sample color on
     /// the full body so a green avatar in a tile can never become a self bubble.
     private func retryWideBody(_ body: RGBABuffer) throws -> [ObsItem] {
-        guard body.width > 3200 else { return [] }
+        // Even a 900-point message pane can downsample small text out of
+        // Vision's first pass. Only split an otherwise empty observation.
+        guard body.width >= 1800 else { return [] }
         let margin = 160 / Double(body.width)
         var result: [ObsItem] = []
         for left in [true, false] {
@@ -158,7 +161,8 @@ extension NativeWeChatOCRSensor {
         inputFloor: Double = 0.20,
         headerBottom: Double = 0.875,
         rgba: RGBABuffer? = nil,
-        groupHint: Bool = false
+        groupHint: Bool = false,
+        unconfirmedSeparator: Bool = false
     ) -> (String, [[String: Any]])? {
         let paneWidth = max(0.2, 1.0 - paneLeft)
         var headerObs: [ObsItem] = []
@@ -200,12 +204,23 @@ extension NativeWeChatOCRSensor {
         let sid = resolved.sid
         engine.rememberKnownSession(sid: sid, name: resolved.policyName)
         let groupFromTitle = groupHint || ChatAmbientPolicy.chatTitle(rawTitle).hasCount
-        let (tier, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: resolved.policyName,
-                                                 observedTitle: rawTitle)
+        let (requested, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: resolved.policyName,
+                                                      observedTitle: rawTitle)
+        // A generic caption cannot disambiguate visually similar dots.
+        // Preserve any existing redaction. Do not infer a grant from pixels.
+        let tier = unconfirmedSeparator && requested == "shareable" ? "local_only" : requested
 
         var chatObs: [ObsItem] = []
         chatObs.reserveCapacity(rawBodyObs.count)
         for raw in rawBodyObs {
+            // A word printed vertically inside a photo can look like a
+            // separate incoming message. Use pixel dimensions, not the
+            // normalized aspect of a wide or tall window. Keep short replies.
+            if let rgba, raw.text.count >= 3, !raw.text.contains(where: \.isNewline) {
+                let width = raw.w * Double(rgba.width) / rgba.area.width
+                let height = raw.h * Double(rgba.height) / rgba.area.height
+                if width < height * 0.55 { continue }
+            }
             if let cleaned = raw.cleaned() {
                 chatObs.append(cleaned)
             } else if groupFromTitle, let rgba, !raw.isGreen, raw.confidence >= 0.30 {

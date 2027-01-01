@@ -1,11 +1,27 @@
 import CoreGraphics
 import Foundation
 
+/// One reason per rejected frame. These fixed counter names are the only
+/// information about rejected titles that goes into the health report.
+enum HeaderMiss: String, CaseIterable {
+    case blank, truncated, symbol, layout, unreadable, disagreement, punctuation
+
+    var sawText: Bool {
+        switch self {
+        case .blank, .truncated, .unreadable: return false
+        default: return true
+        }
+    }
+}
+
 extension NativeWeChatOCRSensor {
     struct ChatHeader {
         let label: String
         /// Bottom-left Vision coordinates, excluding the divider.
         let bodyTop: Double
+        /// Pixel evidence can restore a separator for local use. It cannot
+        /// extend a permission by itself.
+        let inferredSeparator: Bool
     }
 
     /// The capture is always requested at 2x. The title stays the same height in points even when
@@ -60,6 +76,7 @@ extension NativeWeChatOCRSensor {
     }
 
     private struct HeaderInkProfile {
+        let gray: [UInt8]
         let maxX: Int
         let columnHasInk: [Bool]
         let bgGray: UInt8
@@ -100,9 +117,8 @@ extension NativeWeChatOCRSensor {
                 }
             }
         }
-        guard maxX >= 0, !Self.hasTitleEllipsis(gray: gray, ink: columnHasInk, background: bgGray)
-        else { return nil }
-        return HeaderInkProfile(maxX: maxX, columnHasInk: columnHasInk, bgGray: bgGray)
+        guard maxX >= 0 else { return nil }
+        return HeaderInkProfile(gray: gray, maxX: maxX, columnHasInk: columnHasInk, bgGray: bgGray)
     }
 
     private func headerTiles(width: Int, ink: HeaderInkProfile) -> [Range<Int>] {
@@ -247,19 +263,39 @@ extension NativeWeChatOCRSensor {
 
     /// Distinguish empty crops and rejected text without logging either title or image.
     func inspectChatHeader(_ image: CGImage, paneLeft: Double) throws -> (header: ChatHeader?, sawText: Bool) {
+        let result = try diagnoseChatHeader(image, paneLeft: paneLeft)
+        return (result.header, result.miss?.sawText ?? true)
+    }
+
+    func diagnoseChatHeader(_ image: CGImage, paneLeft: Double) throws -> (header: ChatHeader?, miss: HeaderMiss?) {
         let bounds = headerBounds(image, paneLeft: paneLeft)
         let sidebarless = paneLeft <= 0.03
         let cropX = max(ceil(Double(image.width) * paneLeft), sidebarless ? windowButtonEnd(image) : 0)
         let paneW = floor(Double(image.width) - cropX)
         let rightReserve = min(paneW * 0.24, max(88.0, paneW * 0.10))
         let cropW = floor(paneW - rightReserve)
-        guard cropW >= 64, bounds.titleEnd >= 40 else { return (nil, false) }
-        let rect = CGRect(x: cropX, y: 0, width: cropW, height: CGFloat(bounds.titleEnd))
-        guard let cropped = image.cropping(to: rect),
-              let ink = inspectHeaderInk(cropped) else { return (nil, false) }
-        guard !Self.hasUnresolvedHeaderSymbol(cropped, ink: ink.columnHasInk) else { return (nil, true) }
+        guard cropW >= 64, bounds.titleEnd >= 40 else { return (nil, .blank) }
+        let rect = CGRect(x: cropX, y: 0, width: paneW, height: CGFloat(bounds.titleEnd))
+        guard let pane = image.cropping(to: rect),
+              let cropped = Self.excludingHeaderControls(pane, cropWidth: Int(cropW)),
+              let ink = inspectHeaderInk(cropped) else { return (nil, .blank) }
+        guard !Self.hasTitleEllipsis(gray: ink.gray, ink: ink.columnHasInk, background: ink.bgGray)
+        else { return (nil, .truncated) }
+        guard !Self.hasUnresolvedHeaderSymbol(cropped, ink: ink.columnHasInk) else { return (nil, .symbol) }
         let tiles = headerTiles(width: cropped.width, ink: ink)
         let bodyTop = 1 - Double(bounds.bodyStart) / Double(image.height)
+
+        let marks = HeaderPunctuation(gray: ink.gray, background: ink.bgGray, width: cropped.width)
+        func accepted(_ label: String, corroborating other: String? = nil) throws -> (ChatHeader?, HeaderMiss?) {
+            guard let verified = try checkingPunctuation(label, image: cropped, marks: marks) else { return (nil, .punctuation) }
+            let key = ChatAmbientPolicy.canonicalSessionKey(for: verified)
+            if let other, other != label {
+                guard let checked = marks.checkingDots(in: other),
+                      ChatAmbientPolicy.canonicalSessionKey(for: checked) == key else { return (nil, .disagreement) }
+            }
+            let inferred = verified != label || verified.contains(where: ChatAmbientPolicy.middleDots.contains)
+            return (ChatHeader(label: verified, bodyTop: bodyTop, inferredSeparator: inferred), nil)
+        }
 
         func evaluate(_ obs: [ObsItem], minLongConfidence: Float) -> String? {
             Self.extractHeaderGroup(
@@ -277,7 +313,14 @@ extension NativeWeChatOCRSensor {
 
         let obs1 = try runHeaderTiles(cropped, tiles: tiles, bgGray: ink.bgGray, upscalePad: false)
         if let label = evaluate(obs1, minLongConfidence: 0.35) {
-            return (ChatHeader(label: label, bodyTop: bodyTop), true)
+            return try accepted(label)
+        }
+
+        // On an ultrawide strip Vision can return no boxes at all for a
+        // two-character title. Require pixel evidence for the entire name.
+        if tiles.count == 1, obs1.count <= 1, (obs1.first?.text.count ?? 0) <= 5,
+           let name = try readShortDottedPair(cropped, readings: obs1, background: ink.bgGray, marks: marks) {
+            return (ChatHeader(label: name, bodyTop: bodyTop, inferredSeparator: true), nil)
         }
 
         // Only retry on a padded 2x crop when native OCR returned empty despite visible ink or hit
@@ -286,22 +329,21 @@ extension NativeWeChatOCRSensor {
         let onlyControls = obs1.allSatisfy {
             Self.isSupportedHeaderAffordance($0, relX: $0.x, relW: $0.w, sidebarless: sidebarless)
         }
-        guard !isPaused(), !Task.isCancelled, onlyControls || lowConf1 != nil else { return (nil, true) }
+        guard !isPaused(), !Task.isCancelled, onlyControls || lowConf1 != nil else { return (nil, .layout) }
 
         let obs2 = try runHeaderTiles(cropped, tiles: tiles, bgGray: ink.bgGray, upscalePad: true)
         if lowConf1 == nil, let label = evaluate(obs2, minLongConfidence: 0.35) {
-            return (ChatHeader(label: label, bodyTop: bodyTop), true)
+            return try accepted(label)
         }
         if let c1 = lowConf1,
            let c2 = evaluate(obs2, minLongConfidence: 0.30),
            ChatAmbientPolicy.isPlausibleChatTitle(c1),
            ChatAmbientPolicy.isPlausibleChatTitle(c2),
-           ChatAmbientPolicy.canonicalSessionKey(for: c1) == ChatAmbientPolicy.canonicalSessionKey(for: c2),
            Self.extractedTrailingMemberCount(c1) == Self.extractedTrailingMemberCount(c2)
         {
-            return (ChatHeader(label: c1, bodyTop: bodyTop), true)
+            return try accepted(c1, corroborating: c2)
         }
-        return (nil, !obs1.isEmpty || !obs2.isEmpty)
+        return (nil, obs1.isEmpty && obs2.isEmpty ? .unreadable : .disagreement)
     }
 
     private static let inlineHeaderIconScalars = Set("🔔🔕📌□▢◯⊕⊗⊞⊡≡⋮▸▾◂▴".unicodeScalars)

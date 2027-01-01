@@ -37,7 +37,7 @@ final class NativeWeChatOCRSensor {
     enum SurfaceCaptureOutcome {
         case produced(label: String, events: [[String: Any]], commit: () -> Void)
         case alreadyCaptured
-        case noCandidates, noHeader(sawText: Bool), noBody
+        case noCandidates, noHeader(HeaderMiss), noBody
     }
 
     struct ActiveArticleContext {
@@ -360,8 +360,8 @@ final class NativeWeChatOCRSensor {
         case .noCandidates:
             engine.health?.recordRead(.noCandidates)
             return nil
-        case .noHeader(let sawText):
-            engine.health?.recordRead(sawText ? .rejectedHeaderText : .noHeader)
+        case .noHeader(let miss):
+            engine.health?.recordRead(.headerMiss(miss))
             return nil
         case .noBody:
             engine.health?.recordRead(.noBody)

@@ -92,7 +92,31 @@ final class HeaderCaptureTests: XCTestCase {
         let counts = health.snapshot().toJSONObject()
         XCTAssertEqual(counts["ocr_no_header"] as? Int, 2)
         XCTAssertEqual(counts["ocr_header_text_rejected"] as? Int, 1)
+        XCTAssertEqual(counts["ocr_header_blank"] as? Int, 1)
+        XCTAssertEqual(counts["ocr_header_layout"] as? Int, 1)
         XCTAssertFalse(String(describing: counts).contains("ORCHARD"))
+    }
+
+    func testTitleMissReasonsAreExclusiveAndRecordedOnlyAfterPermission() async throws {
+        let health = DaemonHealthTracker(healthURL: nil)
+        let local = EngineManager(dataDir: engine.dataDir, baseURL: engine.baseURL, health: health)
+        let reader = NativeWeChatOCRSensor(engine: local, isPaused: { false }, onCaptureSummary: { _, _ in })
+        for (suffix, metric) in [("…", "truncated"), ("🚀", "symbol")] {
+            let image = try frame(1300, false, true, titleX: 550, labelText: "晨读计划", extra: (suffix, 704))
+            let read = try reader.routeCapturedImage(image, surface: .chat, windowTitle: "WeChat",
+                                                     genericTitle: true, paneLeft: 0.28, inputFloor: 0.2,
+                                                     window: 5, policy: policy)
+            guard case .noHeader = read else { return XCTFail("Unexpected header") }
+            _ = await reader.acknowledge(("", read), window: 5, generation: 0, permitted: { false })
+            XCTAssertEqual(health.snapshot().toJSONObject()["ocr_header_" + metric] as? Int, 0)
+            _ = await reader.acknowledge(("", read), window: 5, generation: 0, permitted: { true })
+            XCTAssertEqual(health.snapshot().toJSONObject()["ocr_header_" + metric] as? Int, 1)
+        }
+        let counts = health.snapshot().toJSONObject()
+        XCTAssertEqual(counts["ocr_no_header"] as? Int, 2)
+        XCTAssertEqual(counts["ocr_no_candidates"] as? Int, 2)
+        XCTAssertEqual(counts["ocr_created"] as? Int, 0)
+        XCTAssertFalse(String(describing: counts).contains("晨读计划"))
     }
 
     func testFixedPointHeaderKeepsFirstBubbleAndItsPrivacy() throws {

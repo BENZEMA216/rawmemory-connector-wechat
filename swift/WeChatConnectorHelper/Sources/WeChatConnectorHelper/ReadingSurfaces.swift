@@ -228,7 +228,7 @@ extension NativeWeChatOCRSensor {
     ) throws -> SurfaceCaptureOutcome {
         guard !isPaused() else { return .noCandidates }
         if surface == .chat {
-            let (header, sawText) = try inspectChatHeader(image, paneLeft: paneLeft)
+            let (header, miss) = try diagnoseChatHeader(image, paneLeft: paneLeft)
             if genericTitle {
                 if let header, Self.isExplicitFavoritesHeader(header.label) {
                     guard policy.captureFavoritesEnabled else { return .noCandidates }
@@ -298,7 +298,7 @@ extension NativeWeChatOCRSensor {
                 }
             }
 
-            guard let header else { return .noHeader(sawText: sawText) }
+            guard let header else { return .noHeader(miss ?? .unreadable) }
             guard let built = try recognizeChat(
                 image,
                 paneLeft: paneLeft,
