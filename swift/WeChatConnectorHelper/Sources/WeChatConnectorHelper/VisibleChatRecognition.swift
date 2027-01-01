@@ -267,7 +267,8 @@ extension NativeWeChatOCRSensor {
             }
             // A tile can look like a large one-letter nickname on a light canvas.
             // Verify the actual tile before letting OCR fragments join the label.
-            if groupFromTitle && tier != "redacted" && !unconfirmedSeparator {
+            let possibleCaptions = obsSurfaces.lazy.filter { $0 == .canvas }.prefix(2).count
+            if (groupFromTitle || possibleCaptions == 2) && tier != "redacted" && !unconfirmedSeparator {
                 for i in chatObs.indices.lazy.filter({ obsSurfaces[$0].isPeerBubble }).prefix(24) {
                     let ob = chatObs[i]
                     let box = CGRect(x: ob.x, y: ob.y, width: ob.w, height: ob.h)
@@ -436,7 +437,7 @@ extension NativeWeChatOCRSensor {
             let txt = ln.text
             guard OCRQuality.accepts(txt) else { continue }
             let marker = WeChatText.uiMarker(txt)
-            if marker.hasPrefix("[草稿]") { continue }
+            if WeChatText.isDraftMarker(marker) { continue }
             if Self.chromeExact.contains(marker) || Self.noiseExact.contains(marker) { continue }
             let relLeft = (ln.x - paneLeft) / paneWidth
             let relRight = (ln.x + ln.w - paneLeft) / paneWidth
@@ -825,6 +826,8 @@ extension NativeWeChatOCRSensor {
 
         var messages: [VisibleChat.Row] = []
         var prevSourceID: String? = nil
+        // Bound the second pass by actual bubbles instead of Vision lines.
+        var avatarBudget = 24
         for (idx, b) in bubbles.enumerated() {
             let body = b.lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !Self.noiseExact.contains(body), OCRQuality.accepts(body),
@@ -909,10 +912,25 @@ extension NativeWeChatOCRSensor {
                 ],
             ]
             if let p = proj { ev["project"] = p }
-            let plain = b.mayTrack && !b.hasQuotePill && content["url"] == nil &&
+            // A clearly visible ordinary bubble can be retained locally even
+            // when its speaker label cannot be trusted.
+            let plain = (b.surface.isPeerBubble || b.isGreen) && !b.hasQuotePill && content["url"] == nil &&
                 ctx["is_reply"] == nil && ctx["attachments"] == nil && !b.recalled
-            let avatar = plain && b.side == "peer" ? avatars.first { $0.line == b.firstBox }?.value : nil
-            messages.append(VisibleChat.Row(event: ev, firstBox: b.firstBox, plain: plain, avatar: avatar))
+            var avatar: PeerAvatar?
+            if isGroup, tier != "redacted", !unconfirmedSeparator, plain, b.mayTrack, b.side == "peer", let rgba {
+                // The first line may have become wider after horizontal
+                // merging, or only the captions may have proved a group.
+                avatar = avatars.first { $0.line == b.firstBox }?.value
+                if avatar == nil && avatarBudget > 0 {
+                    avatarBudget -= 1
+                    avatar = Self.peerAvatar(in: rgba, paneLeft: paneLeft, firstLine: b.firstBox)
+                }
+            }
+            let bounds = b.firstBox.union(b.lastBox)
+            let atEdge = headerBottom - bounds.maxY < 0.55 * b.firstBox.height ||
+                bounds.minY - inputFloor < 0.55 * b.lastBox.height
+            messages.append(VisibleChat.Row(event: ev, firstBox: b.firstBox, plain: plain, avatar: avatar,
+                                            fullBox: bounds, touchesBoundary: atEdge))
             prevSourceID = sourceID
         }
         return messages.isEmpty ? nil : VisibleChat(name: normName, sid: sid, episode: episodeID,

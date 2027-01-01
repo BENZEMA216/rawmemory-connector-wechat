@@ -18,7 +18,8 @@ struct ContinuityProbe {
         let endpoint = LocalHub.endpoint(CommandLine.arguments[2])!
         let action = CommandLine.arguments[3]
         let room = "Marble Studio"
-        let lines = ["First sample ready", "Second draft checked", "Third review tomorrow"]
+        let lines = action == "single" ? ["First sample ready"] :
+            ["First sample ready", "Second draft checked", "Third review tomorrow"]
         var policy = ChatAmbientPolicy(ocrCaptureAllLocalOnly: true)
         policy.allowSessions = [ChatAmbientPolicy.canonicalSessionID(for: room)]
         let health = DaemonHealthTracker(healthURL: nil)
@@ -36,16 +37,22 @@ struct ContinuityProbe {
             let hidden = action == "initial"
             let image = try renderChatFixture(lines, header: room, offset: hidden ? 0 : -46, hide: hidden ? 0 : nil)
             require(try await submit(image) == (hidden ? 3 : 0))
-        case "name", "retry", "existing", "revisit":
+        case "name", "retry", "existing", "revisit", "priorBanner", "priorBubble", "busyInitial", "mixedRetry", "single":
             let hidden = try renderChatFixture(lines, header: room, hide: 0)
-            let named = try renderChatFixture(lines, header: room, offset: -46)
+            let mixed = action == "mixedRetry"
+            let named = try renderChatFixture(mixed ? lines + ["Next sample arrived"] : lines, header: room, offset: -46)
             let before = try await submit(hidden)
-            require(before == (action == "revisit" || action == "existing" ? 0 : 3))
+            if action == "priorBanner" || action == "priorBubble" {
+                let sid = ChatAmbientPolicy.canonicalSessionID(for: room)
+                engine.recordCapturedMessage(sid: "\(sid)|sender:Quartz|0", text: lines[0],
+                    kind: action == "priorBanner" ? "notification_message" : "visible_message")
+            }
+            require(before == (action == "revisit" || action == "existing" ? 0 : lines.count))
             let n = try await submit(named, force: true)
-            require(n == 0)
+            require(n == (mixed ? 1 : 0))
             let again = try await submit(hidden)
             require(again == 0)
-            let actual = action == "name" || action == "retry"
+            let actual = action != "revisit" && action != "existing"
             require(health.snapshot().ocrSenderUpdates == (actual ? 1 : 0))
             require(health.snapshot().ocrSenderTrackedCandidates >= 1)
         case "title", "switch":

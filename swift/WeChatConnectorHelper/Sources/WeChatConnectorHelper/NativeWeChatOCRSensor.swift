@@ -36,7 +36,7 @@ final class NativeWeChatOCRSensor {
 
     enum SurfaceCaptureOutcome {
         case produced(label: String, events: [[String: Any]], commit: () -> Void)
-        case held(HeaderMiss, commit: () -> Void)
+        case held(HeaderMiss, commit: () -> Bool)
         case alreadyCaptured
         case noCandidates, noHeader(HeaderMiss), noBody
     }
@@ -390,7 +390,7 @@ final class NativeWeChatOCRSensor {
                 // A restored title may redraw exactly the last acknowledged frame.
                 // It must be read again before pending text can leave memory.
                 lastFrameHashes.removeValue(forKey: window)
-                commit()
+                guard commit() else { return nil }
                 engine.health?.recordTitleHold()
                 return 0
             }
@@ -404,8 +404,24 @@ final class NativeWeChatOCRSensor {
             engine.health?.recordRead(.noBody)
             return nil
         case .produced(let label, let events, let commit):
+            // Delivery can wait behind another channel. Expiry or an
+            // interrupt while queued must revoke the provisional evidence.
+            let reliesOnHistory = events.contains { row in
+                guard let ctx = row["context"] as? [String: Any] else { return false }
+                return ctx["title_evidence"] != nil || ctx["sender_evidence"] as? String == "later_label"
+                    || ctx["sender_evidence"] as? String == "continuous_bubble"
+            }
+            func evidenceIsLive() -> Bool {
+                guard reliesOnHistory else { return true }
+                return stateLock.withLock {
+                    guard epoch == generation, let current = chatHistory,
+                          current.scope.window.window == window, current.valid(at: uptime()) else { return false }
+                    return current.scope.controls == ChatControlStamp(in: engine.dataDir)
+                }
+            }
+            guard evidenceIsLive() else { return nil }
             engine.health?.recordChatCandidates(events)
-            let result = await engine.ingestBatch(events, while: permitted)
+            let result = await engine.ingestBatch(events, while: { permitted() && evidenceIsLive() })
             engine.health?.recordOutcome(.ocr, candidates: events.count, created: result)
             guard let created = result, permitted() else { return nil }
             let accepted = stateLock.withLock {

@@ -48,7 +48,9 @@ final class SenderRevisionTests: XCTestCase {
         XCTAssertTrue(ledger().prepare([edit], controls: controls, now: now).changes.isEmpty)
         XCTAssertTrue(current.prepare([edit, edit], controls: controls, now: now).changes.isEmpty)
         XCTAssertTrue(current.prepare([edit, row(nil)], controls: controls, now: now).changes.isEmpty)
-        XCTAssertEqual(current.prepare([edit], controls: controls, now: now).changes.count, 1)
+        let authorized = current.prepare([edit], controls: controls, now: now)
+        XCTAssertEqual(authorized.changes.count, 1)
+        XCTAssertTrue(current.reserveChanges(authorized))
         current.acknowledged([edit], newCount: 0)
         for event in [initial, edit, row(nil), row("continuous_bubble")] {
             let plan = ledger().prepare([event], controls: controls, now: now)
@@ -119,5 +121,114 @@ final class SenderRevisionTests: XCTestCase {
             XCTAssertEqual(try String(contentsOf: elsewhere, encoding: .utf8), raw)
             try fm.removeItem(at: file)
         }
+    }
+
+    func testReserveOnlyAtSendAndUndoOnlyAnUnsentRequest() throws {
+        let initial = row("unknown")
+        let edit = row("later_label")
+        var live = ledger()
+        let original = live.prepare([initial], controls: controls, now: now)
+        live.acknowledged(original.ordinary, newCount: 1)
+        let mixed = live.prepare([row("unknown", body: "New ordinary line"), edit], controls: controls, now: now)
+        XCTAssertEqual(mixed.changes.count, 1)
+        XCTAssertEqual(mixed.ordinary.count, 1)
+        // The ordinary request did not leave the process.
+        live.releaseUnsent(mixed, changes: false)
+        let retry = live.prepare([edit], controls: controls, now: now)
+        XCTAssertEqual(retry.changes.count, 1)
+        XCTAssertTrue(live.reserveChanges(retry))
+        XCTAssertTrue(live.prepare([edit], controls: controls, now: now).changes.isEmpty)
+        live.releaseUnsent(retry, changes: true)
+        let next = live.prepare([edit], controls: controls, now: now)
+        XCTAssertEqual(next.changes.count, 1)
+        XCTAssertTrue(live.reserveChanges(next))
+        // A response lost after a possible commit must never unlock a cold replay.
+        XCTAssertTrue(ledger().prepare([initial, row(nil)], controls: controls, now: now).ordinary.isEmpty)
+        let second = live.prepare([row("unknown", body: "Unrelated new row")], controls: controls, now: now)
+        XCTAssertEqual(second.ordinary.count, 1)
+        let state = try Data(contentsOf: file)
+        live.releaseUnsent(next, changes: true)
+        XCTAssertEqual(try Data(contentsOf: file), state)
+    }
+
+    func testOrdinalChangeCannotUndoWithdrawalOrOverrideEvenAfterRestart() throws {
+        for action in ["_tombstones.jsonl", "_privacy_overrides.jsonl"] {
+            for ordinal in [0, 1] {
+                let raw = root.appendingPathComponent("raw")
+                try FileManager.default.createDirectory(at: raw, withIntermediateDirectories: true)
+                let initial = row("unknown", ordinal: ordinal)
+                var live = ledger()
+                let result = live.prepare([initial], controls: controls, now: now)
+                live.acknowledged(result.ordinary, newCount: 1)
+                try Data("{}".utf8).write(to: raw.appendingPathComponent(action))
+                let changed = [row(nil), row(nil, ordinal: 1), row("unknown", ordinal: 1 - ordinal)]
+                let cold = ledger().prepare(changed, controls: controls, now: now)
+                XCTAssertTrue(cold.ordinary.isEmpty)
+                XCTAssertTrue(live.prepare([row("later_label", ordinal: ordinal)], controls: controls, now: now).changes.isEmpty)
+                let other = [row(nil, room: "unrelated"), row(nil, body: "A different message")]
+                XCTAssertEqual(ledger().prepare(other, controls: controls, now: now).ordinary.count, 2)
+                try FileManager.default.removeItem(at: root)
+            }
+        }
+    }
+
+    func testFullLedgerIsReadableAndNewEntriesNeverEvictPriorGuards() throws {
+        let batch = (0..<1024).map { row("unknown", body: "row \($0)") }
+        let plan = ledger().prepare(batch, controls: controls, now: now)
+        XCTAssertEqual(plan.ordinary.count, 1024)
+        XCTAssertLessThanOrEqual(try Data(contentsOf: file).count, CaptureBoundary.maxPauseFileBytes)
+        let next = ledger().prepare([row("unknown"), row(nil, body: "Unrelated")], controls: controls, now: now)
+        XCTAssertTrue(next.unavailable)
+        XCTAssertEqual(next.ordinary.count, 1)
+        XCTAssertEqual(next.ordinary.first?["actor"] as? String, "Quartz")
+    }
+
+    func testDefiniteConnectionFailureLeavesNoGhostUnknown() async throws {
+        let unavailableHub = EngineManager(dataDir: root, baseURL: URL(string: "http://127.0.0.1:1")!,
+                                           stateDir: file.deletingLastPathComponent())
+        let sent = await unavailableHub.ingestBatch([row("unknown")], while: { true })
+        XCTAssertNil(sent)
+        try Data("{}".utf8).write(to: root.appendingPathComponent("privacy_pause_history.json"))
+        XCTAssertEqual(ledger().prepare([row(nil)], controls: controls).ordinary.count, 1)
+        var live = ledger()
+        let clock = Date().timeIntervalSince1970
+        func fresh(_ evidence: String) -> Event {
+            let ts = Int64(clock * 1000)
+            return row(evidence).merging(["t_start": ts, "t_end": ts]) { _, value in value }
+        }
+        let retried = live.prepare([fresh("unknown")], controls: controls, now: clock)
+        live.acknowledged(retried.ordinary, newCount: 1)
+        XCTAssertEqual(live.prepare([fresh("later_label")], controls: controls, now: clock).changes.count, 1)
+    }
+
+    func testValidReceiptCannotRetireAnotherActorsObservationOrModifyItsThread() {
+        var live = ledger()
+        let initial = live.prepare([row("unknown")], controls: controls, now: now)
+        live.acknowledged(initial.ordinary, newCount: 1)
+        let target = row("later_label")
+        let other = row(nil, actor: "Cedar")
+        let foreignAlias = (other["provenance"] as? Event)?["source_id"] as? String
+        for change: Event in [
+            ["sender_observation_id": foreignAlias ?? ""],
+            ["visible_occurrence": 1],
+            ["thread_id": "wx_thr_fixture-room_20270116"]
+        ] {
+            var forged = target
+            forged["context"] = (target["context"] as? Event)?.merging(change) { _, value in value }
+            XCTAssertTrue(live.prepare([forged], controls: controls, now: now).changes.isEmpty)
+        }
+        XCTAssertEqual(live.prepare([target], controls: controls, now: now).changes.count, 1)
+    }
+
+    func testRedactedObservationIsPassedThroughWithNoEditableReceipt() {
+        var live = ledger()
+        var restricted = row("unknown")
+        restricted["privacy"] = ["tier": "redacted", "locked": true] as Event
+        let result = live.prepare([restricted], controls: controls, now: now)
+        XCTAssertEqual(result.ordinary.count, 1)
+        XCTAssertEqual((result.ordinary.first?["privacy"] as? Event)?["tier"] as? String, "redacted")
+        live.acknowledged(result.ordinary, newCount: 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertTrue(live.prepare([row("later_label")], controls: controls, now: now).changes.isEmpty)
     }
 }

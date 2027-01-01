@@ -33,6 +33,11 @@ enum WeChatText {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    static func isDraftMarker(_ marker: String) -> Bool {
+        let prefix = marker.prefix(7).lowercased()
+        return prefix.hasPrefix("[草稿]") || prefix.hasPrefix("[draft]")
+    }
+
     /// Only a genuine outgoing bubble or an explicit system notice can assert ownership.
     static func incomingActor(_ name: String) -> String {
         let key = uiMarker(name).precomposedStringWithCompatibilityMapping.lowercased()

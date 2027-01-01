@@ -72,6 +72,18 @@ extension NativeWeChatOCRSensor {
 
         guard let first = read(pad: 12) else { return fallback }
         if first.confidence < 0.8 {
+            // A faint, short CJK name can remain uncertain even in the
+            // isolated crop. A magnified read may confirm the same spelling
+            // only. Stop at a conflict and share the per-frame retry budget.
+            if weak, original.count <= 3, first.text == original,
+               original.unicodeScalars.allSatisfy({ $0.properties.isIdeographic }) {
+                for pad: CGFloat in [8, 16] {
+                    guard let larger = read(pad: pad, magnify: true) else { continue }
+                    guard larger.text == original else { return nil }
+                    if larger.confidence >= 0.8 { return original }
+                }
+                return nil
+            }
             // Tiny mixed-script labels may look Latin at window scale. Require
             // the same complete label at 2x and a high-confidence confirmation.
             guard weak, original.count <= 3,

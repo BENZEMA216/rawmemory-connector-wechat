@@ -27,11 +27,28 @@ struct ChatReceipt {
 }
 
 extension ChatHistory {
+    /// With two directly read titles and an independent selection/caption
+    /// witness, a single unique bubble can stay attached to its own receipt.
+    /// This path is never available to bridge a missing title.
+    private func senderPairs(_ next: Page) -> [Int: Int]? {
+        if let pairs = bridge(next) { return pairs }
+        guard gap == nil, scope.window.canBridge, page.hasOneCompleteRow, next.hasOneCompleteRow,
+              let a = page.anchors.first, let b = next.anchors.first,
+              a.distinctive, b.distinctive, a.match.side == "peer", a.match.key == b.match.key,
+              a.match.actor == nil || b.match.actor == nil || a.match.actor == b.match.actor,
+              a.avatar != nil, a.avatar == b.avatar else { return nil }
+        let old = a.match.box, new = b.match.box
+        guard abs(old.minX - new.minX) <= 0.004, abs(old.maxX - new.maxX) <= 0.004,
+              abs(old.height - new.height) <= 0.006,
+              abs(old.midY - new.midY) <= min(0.045, 1.5 * min(old.height, new.height)) else { return nil }
+        return [0: 0]
+    }
+
     /// An avatar is a veto or corroboration, never a directory of people. A
     /// label is usable only for the same unique bubble in an aligned scroll.
     func reconcileSenders(in chat: inout VisibleChat, next: inout Page) {
-        guard let pairs = bridge(next) else { return }
-        let observations = page.anchors + next.anchors
+        guard let pairs = senderPairs(next) else { return }
+        let observations = page.anchors + (gap?.frames.flatMap { $0.page.anchors } ?? []) + next.anchors
         var aliases = [String: String]()
         for (i, j) in pairs {
             let before = page.anchors[i], after = next.anchors[j]

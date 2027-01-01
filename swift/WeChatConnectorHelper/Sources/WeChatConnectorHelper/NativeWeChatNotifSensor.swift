@@ -275,7 +275,7 @@ final class NativeWeChatNotifSensor {
 
     private static func isMessageBody(_ text: String) -> Bool {
         let marker = WeChatText.uiMarker(text)
-        return !marker.isEmpty && !marker.hasPrefix("[草稿]") && !maskedBodies.contains(marker.lowercased())
+        return !marker.isEmpty && !WeChatText.isDraftMarker(marker) && !maskedBodies.contains(marker.lowercased())
     }
 
     func bannerEvent(lines rawLines: [String], policy: ChatAmbientPolicy) -> [String: Any]? {

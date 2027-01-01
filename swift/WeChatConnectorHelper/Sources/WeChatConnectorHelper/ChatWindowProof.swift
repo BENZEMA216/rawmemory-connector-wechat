@@ -27,8 +27,9 @@ struct ChatWindowProof: Equatable {
     var canBridge: Bool { selected != nil || caption?.isEmpty == false }
 
     /// The app requests 2x captures. Locate a single full selected row by the
-    /// green margins. Hash the avatar and top label, skipping timestamp and
-    /// preview. Never OCR the sidebar or keep these pixels between calls.
+    /// green margins. Include the complete top line. Reserving a fixed
+    /// timestamp width can drop real title suffixes. A changed timestamp
+    /// may veto recovery. Never OCR the sidebar or read the preview line.
     private static func selectedRoom(in image: CGImage, pane: Int) -> SHA256.Digest? {
         let h = image.height
         guard (380...1600).contains(pane), (400...8192).contains(h), pane <= image.width else { return nil }
@@ -53,7 +54,7 @@ struct ChatWindowProof: Equatable {
             start = y + 1
         }
         guard let row = found,
-              let band = strip(144, row.lowerBound + 18, pane - 144 - 94, min(57, row.count / 2)) else { return nil }
+              let band = strip(144, row.lowerBound + 18, pane - 144 - 18, min(57, row.count / 2)) else { return nil }
         var labelInk = 0
         for y in 0..<band.height {
             for x in 114..<band.width {
@@ -62,7 +63,12 @@ struct ChatWindowProof: Equatable {
             }
         }
         guard labelInk >= 50 else { return nil }
-        return band.bytes.withUnsafeBytes { SHA256.hash(data: $0) }
+        // Two sidebar rows can have indistinguishable truncated captions.
+        // Never bridge a change of selection position on those pixels alone.
+        var hash = SHA256()
+        withUnsafeBytes(of: row.lowerBound) { hash.update(bufferPointer: $0) }
+        band.bytes.withUnsafeBytes { hash.update(bufferPointer: $0) }
+        return hash.finalize()
     }
 }
 
@@ -70,6 +76,12 @@ struct ChatWindowProof: Equatable {
 /// ticks. Only stat the control files. Do not open the archive or any chat.
 struct ChatControlStamp: Equatable {
     private var values: [Int64] = []
+    private var archiveActions: [Int64] = []
+    // A repeated phrase can change ordinal as labels change. Only deletion
+    // and visibility edits have to cross that ordinal boundary.
+    var archiveDigest: String {
+        EngineManager.sha256Prefix(archiveActions.map(String.init).joined(separator: ","), length: 16)
+    }
     var digest: String {
         EngineManager.sha256Prefix(values.map(String.init).joined(separator: ","), length: 16)
     }
@@ -78,6 +90,10 @@ struct ChatControlStamp: Equatable {
         for file in ["privacy_pause.json", "privacy_pause_history.json", "raw/_tombstones.jsonl",
                      "raw/_privacy_overrides.jsonl", "plugin_configs/rawmemory-connector-wechat.json",
                      "inbox/chat/chat_allowlist.json"] {
+            let start = values.count
+            defer {
+                if file.hasPrefix("raw/") { archiveActions.append(contentsOf: values[start...]) }
+            }
             var info = stat()
             guard lstat(root.appendingPathComponent(file).path, &info) == 0 else {
                 guard errno == ENOENT else { return nil }

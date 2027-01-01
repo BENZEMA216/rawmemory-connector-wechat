@@ -21,12 +21,22 @@ struct ChatHistory {
         var original: ChatReceipt
     }
     struct Page {
+        private struct Slot {
+            let key: String
+            let box: CGRect
+            let lineHeight: CGFloat
+        }
+        private var slots: [Slot] = []
+        private var clipped = false
+        var hasOneCompleteRow: Bool { slots.count == 1 && anchors.count == 1 && !clipped }
         var anchors: [Anchor] = []
         var bodies: Set<String> = []
         init(_ chat: VisibleChat) {
             for (index, row) in chat.messages.enumerated() {
                 let key = row.bodyKey
                 bodies.insert(key)
+                clipped = clipped || row.touchesBoundary
+                slots.append(Slot(key: key, box: row.fullBox ?? row.firstBox, lineHeight: row.firstBox.height))
                 guard row.plain else { continue }
                 let actor: String? = row.actor == "peer" ? nil : row.actor
                 anchors.append(Anchor(index: index, distinctive: row.distinctive, match: .init(key: key, side: row.peer ? "peer" : "self",
@@ -43,11 +53,13 @@ struct ChatHistory {
             // geometry. It must never be added as an extra message in a gap.
             let shifts = pairs.map { next.anchors[$1].match.box.midY - anchors[$0].match.box.midY }.sorted()
             let delta = shifts[shifts.count / 2]
-            for old in anchors where !next.bodies.contains(old.match.key) {
-                let y = old.match.box.midY + delta
-                for new in next.anchors where !bodies.contains(new.match.key) {
-                    let tolerance = min(old.match.box.height, new.match.box.height) * 0.75
-                    if abs(new.match.box.midY - y) <= tolerance { return [:] }
+            // A newly revealed suffix can turn a bubble into an attachment,
+            // link or reply. These still occupy space, even as non-anchors.
+            for old in slots where !next.bodies.contains(old.key) {
+                let box = old.box.offsetBy(dx: 0, dy: delta)
+                for new in next.slots where !bodies.contains(new.key) {
+                    let overlap = min(box.maxY, new.box.maxY) - max(box.minY, new.box.minY)
+                    if overlap >= min(old.lineHeight, new.lineHeight) * 0.25 { return [:] }
                 }
             }
             return pairs
@@ -55,12 +67,18 @@ struct ChatHistory {
     }
     static let maxGap: TimeInterval = 10.5
 
+    struct HeldPage {
+        let page: Page
+        let carried: [Int: Int]
+    }
     struct Gap {
         let id = UUID()
-        var page: Page
-        var carried: [Int: Int]
-        var rows: [VisibleChat.Row]
-        var count: Int
+        let previous: HeldPage?
+        let latest: HeldPage
+        let rows: [VisibleChat.Row]
+        var page: Page { latest.page }
+        var frames: [HeldPage] { previous.map { [$0, latest] } ?? [latest] }
+        var count: Int { previous == nil ? 1 : 2 }
     }
 
     let scope: Scope
@@ -82,9 +100,11 @@ struct ChatHistory {
     /// step. Pairwise overlap alone permits a chain to drift to another chat.
     func bridge(_ next: Page) -> [Int: Int]? {
         var direct = page.matches(next)
-        if let gap {
-            let last = gap.page.matches(next)
-            direct = direct.filter { a, b in gap.carried[a].flatMap { last[$0] } == b }
+        // Recheck both held frames. A partial bubble or conflicting avatar
+        // in the first can have already scrolled away in the second.
+        for frame in gap?.frames ?? [] {
+            let last = frame.page.matches(next)
+            direct = direct.filter { a, b in frame.carried[a].flatMap { last[$0] } == b }
         }
         // Short replies can follow a proved scroll, never establish it.
         guard direct.keys.filter({ page.anchors[$0].distinctive }).count >= 2 else { return nil }
@@ -109,7 +129,7 @@ struct ChatHistory {
             pending.append(row)
         }
         guard pending.count <= 12, pending.reduce(0, { $0 + $1.body.utf8.count }) <= 16_384 else { return false }
-        gap = Gap(page: next, carried: carried, rows: pending, count: (gap?.count ?? 0) + 1)
+        gap = Gap(previous: gap?.latest, latest: HeldPage(page: next, carried: carried), rows: pending)
         return true
     }
 
@@ -117,13 +137,16 @@ struct ChatHistory {
         guard let gap, bridge(next) != nil else { return }
         // The freshly read row wins when text is still visible. Only deliver
         // missed rows and never make the raw archive twice for one bubble.
-        let missing = gap.rows.filter { !next.bodies.contains($0.bodyKey) }
+        let missing = gap.rows.filter { !$0.touchesBoundary && !next.bodies.contains($0.bodyKey) }
         chat.messages.insert(contentsOf: missing, at: 0)
     }
 }
 
 extension VisibleChat.Row {
-    var bodyKey: String { EngineManager.sha256Prefix(WeChatText.singleLine(body), length: 32) }
+    var bodyKey: String {
+        // Replying with the exact same words on the opposite side is common.
+        (peer ? "p" : "s") + EngineManager.sha256Prefix(WeChatText.singleLine(body), length: 32)
+    }
     var distinctive: Bool {
         let letters = body.unicodeScalars.filter { CharacterSet.letters.contains($0) }
         return letters.count >= 5 && Set(letters).count >= 4
@@ -138,7 +161,8 @@ extension VisibleChat.Row {
 
 extension NativeWeChatOCRSensor {
     func holdMissingTitle(_ image: CGImage, proof: ChatWindowProof, paneLeft: Double, inputFloor: Double,
-                          policy: ChatAmbientPolicy, miss: HeaderMiss) throws -> SurfaceCaptureOutcome {
+                          policy: ChatAmbientPolicy, miss: HeaderMiss,
+                          nativeTitle: String? = nil) throws -> SurfaceCaptureOutcome {
         guard miss == .blank || miss == .unreadable,
               policy.ambientOcrEnabled, !isPaused(), proof.canBridge,
               var prior = stateLock.withLock({ chatHistory }),
@@ -149,14 +173,17 @@ extension NativeWeChatOCRSensor {
         let top = 1 - Double(bounds.bodyStart) / Double(image.height)
         let provisional = ChatHeader(label: prior.rawTitle, bodyTop: top, inferredSeparator: false)
         guard var chat = try readChat(image, paneLeft: paneLeft, inputFloor: inputFloor, window: proof.window,
-                                      windowTitle: proof.caption, policy: policy, header: provisional,
+                                      windowTitle: nativeTitle ?? proof.caption, policy: policy, header: provisional,
                                       pendingEpisode: prior.episode) else { return .noHeader(miss) }
         chat.protectUnresolved()
         guard prior.valid(at: uptime()), prior.hold(chat), let token = prior.gap?.id else { return .noHeader(miss) }
         return .held(miss, commit: { [weak self] in
-            guard let self, prior.valid(at: self.uptime()) else { return }
+            guard let self, prior.valid(at: self.uptime()),
+                  self.chatHistory?.scope == prior.scope,
+                  prior.scope.controls == ChatControlStamp(in: self.engine.dataDir) else { return false }
             self.chatHistory = prior
             self.expireGap(token, after: ChatHistory.maxGap - (self.uptime() - prior.lastClear))
+            return true
         })
     }
 

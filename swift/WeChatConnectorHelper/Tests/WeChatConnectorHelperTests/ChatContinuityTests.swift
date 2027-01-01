@@ -345,4 +345,181 @@ final class ChatContinuityTests: XCTestCase {
             XCTAssertNil(history.gap)
         }
     }
+
+    func testUnreadableOrReservedNicknameDoesNotVetoOrdinaryText() async throws {
+        let clear = try renderChatFixture(Array(lines.prefix(2)), header: room)
+        _ = try commit(routed(clear))
+        try await acceptGap(renderChatFixture(lines, header: nil, labels: [2: "self"]))
+        let events = try commit(routed(clear))
+        let pending = try XCTUnwrap(events.first { text($0) == lines[2] })
+        XCTAssertEqual(pending["actor"] as? String, "peer")
+        XCTAssertEqual((pending["privacy"] as? Event)?["tier"] as? String, "local_only")
+        XCTAssertEqual((pending["context"] as? Event)?["title_evidence"] as? String, "confirmed_across_gap")
+    }
+
+    func testTwoFaintCJKGlyphsCanRecoverOnTheSameTileInBothThemes() async throws {
+        let rows = ["今天准备拍日落", "明天开始选照片", "相册最后再排版"]
+        for (width, height, pane, point, dark) in [(2000,1600,560,36,false), (3024,1898,718,46,true)] {
+            reader.interrupt()
+            func step(_ gap: Bool, _ shift: Int) throws -> Sensor.SurfaceCaptureOutcome {
+                let img = try renderChatFixture(gap ? rows : Array(rows.prefix(2)), header: gap ? nil : "多彩摄影社",
+                    selected: "多彩", offset: shift, hide: shift <= 0 ? 0 : nil, dark: dark,
+                    labels: [0: "向日葵", 1: "白月光", 2: "风筝"], layout: (width, height, pane, point))
+                return try reader.evaluateFrame(img, surface: .chat, title: "WeChat", width: Double(width) / 2,
+                                                window: 8, policy: policy, force: true).1
+            }
+            let first = try commit(step(false, 0))
+            XCTAssertEqual(first.count, 2)
+            let n = await reader.acknowledge(("without", try step(true, -28)), window: 8, generation: reader.epoch,
+                                              permitted: { true })
+            XCTAssertEqual(n, 0)
+            let events = try commit(step(false, 12))
+            XCTAssertEqual(events.count, 3)
+            let third = try XCTUnwrap(events.first { text($0) == rows[2] })
+            XCTAssertEqual(third["actor"] as? String, "风筝")
+            XCTAssertEqual((third["privacy"] as? Event)?["locked"] as? Bool, true)
+        }
+    }
+
+    func testConflictingAvatarCannotLendANicknameThroughEitherHeldFrame() async throws {
+        for conflictFirst in [true, false] {
+            reader.interrupt()
+            let first = try commit(routed(renderChatFixture(lines, header: room)))
+            XCTAssertEqual(first.first?["actor"] as? String, "Quartz")
+            for conflict in [conflictFirst, !conflictFirst] {
+                let extra = conflict ? ["Another sample answer"] : []
+                let missing = try routed(renderChatFixture(lines + extra, header: nil, hide: 0, labels: [3: "Cedar"]))
+                let n = await reader.acknowledge(("", missing), window: 8, generation: reader.epoch, permitted: { true })
+                XCTAssertEqual(n, 0)
+            }
+            XCTAssertEqual(reader.chatHistory?.gap?.count, 2)
+            let read = try commit(routed(renderChatFixture(lines, header: room, hide: 0)))
+            let firstRow = try XCTUnwrap(read.first { text($0) == lines[0] })
+            XCTAssertEqual(firstRow["actor"] as? String, "peer")
+            XCTAssertEqual((firstRow["privacy"] as? Event)?["tier"] as? String, "local_only")
+        }
+    }
+
+    func testExpiredHoldCannotAdvertiseSuccessfulCapture() async throws {
+        var t = 100.0
+        reader.uptime = { t }
+        _ = try commit(routed(renderChatFixture(Array(lines.prefix(2)), header: room)))
+        let held = try routed(renderChatFixture(lines, header: nil))
+        t += ChatHistory.maxGap + 0.01
+        let result = await reader.acknowledge(("x", held), window: 8, generation: reader.epoch, permitted: { true })
+        XCTAssertNil(result)
+        XCTAssertNil(reader.chatHistory?.gap)
+    }
+
+    func testDraftMarkersInBothLanguagesNeverBecomeChat() {
+        func obs(_ body: String, _ y: Double) -> Sensor.ObsItem {
+            .init(text: body, x: 0.36, y: y, w: 0.22, h: 0.026, confidence: 0.99, isGreen: false)
+        }
+        let items = [obs(room + " (24)", 0.93), obs("[草稿] not sent", 0.71), obs("[Draft] not sent", 0.60),
+                     obs("[DRAFT] not sent", 0.51), obs("Draft the chapter", 0.40)]
+        let result = reader.buildEvents(observations: items, paneLeft: 0.28, overrideTitle: nil, policy: policy, window: 8)
+        XCTAssertEqual(result?.1.map(text), ["Draft the chapter"])
+    }
+
+    func testSelectedRowsDifferingOnlyAtTheirRightEdgeCannotBeBridged() throws {
+        let prefix = "Marble Atelier   "
+        func proof(_ suffix: String) throws -> ChatWindowProof {
+            ChatWindowProof(try renderChatFixture(lines, header: room, selected: prefix + suffix),
+                            window: 8, paneLeft: 0.28, inputFloor: 0.2, nativeTitle: nil)
+        }
+        let a = try proof("A"), b = try proof("B")
+        XCTAssertTrue(a.canBridge)
+        XCTAssertNotEqual(a, b)
+    }
+
+    func testRevealedFirstOrLastLineOfAMultilineMessageWinsEvenAfterTwoMisses() throws {
+        let clear = try renderChatFixture(lines, header: room)
+        let header = try XCTUnwrap(reader.readChatHeader(clear, paneLeft: 0.28))
+        let sample = try XCTUnwrap(reader.readChat(clear, paneLeft: 0.28, inputFloor: 0.2, window: 8,
+                                                  windowTitle: nil, policy: policy, header: header))
+        _ = try commit(routed(renderChatFixture(Array(lines.prefix(2)), header: room)))
+        let confirmed = try XCTUnwrap(reader.chatHistory)
+        for firstClipped in [true, false] {
+            for plain in [true, false] {
+                var live = confirmed
+                XCTAssertTrue(live.hold(sample))
+                var short = sample
+                let old = short.messages.removeLast()
+                XCTAssertTrue(live.hold(short))
+                var body = try XCTUnwrap(old.event["content"] as? Event)
+                let extra = plain ? "Second visible line" : "document.pdf"
+                body["text"] = firstClipped ? extra + "\n" + old.body : old.body + "\n" + extra
+                let newLine = old.firstBox.offsetBy(dx: 0, dy: old.firstBox.height * (firstClipped ? 1.3 : -1.3))
+                let revised = old.event.merging(["content": body]) { _, value in value }
+                short.messages.append(.init(event: revised, firstBox: firstClipped ? newLine : old.firstBox,
+                                            plain: plain, avatar: nil, fullBox: newLine.union(old.firstBox)))
+                live.recover(into: &short, next: .init(short))
+                XCTAssertEqual(short.messages.count, 3)
+                XCTAssertFalse(short.messages.contains(where: { $0.body == old.body }))
+            }
+        }
+    }
+
+    func testSameReplyOnBothSidesPreservesEachSpeaker() throws {
+        let clear = try renderChatFixture(lines, header: room)
+        let sample = try XCTUnwrap(reader.readChat(clear, paneLeft: 0.28, inputFloor: 0.2, window: 8,
+                                                  windowTitle: nil, policy: policy, header: nil))
+        _ = try commit(routed(renderChatFixture(Array(lines.prefix(2)), header: room)))
+        var live = try XCTUnwrap(reader.chatHistory)
+        XCTAssertTrue(live.hold(sample))
+        var next = sample
+        var own = next.messages.removeLast()
+        own.event["actor"] = "self"
+        own.context["bubble_side"] = "self"
+        let box = CGRect(x: 0.74, y: 0.27, width: 0.14, height: 0.024)
+        next.messages.append(.init(event: own.event, firstBox: box, plain: true, avatar: nil))
+        live.recover(into: &next, next: .init(next))
+        XCTAssertEqual(next.messages.filter { $0.body == own.body }.map(\.actor), ["Quartz", "self"])
+    }
+
+    func testSingleDistinctiveBubbleWithTwoConfirmedTitlesCanRecoverANickname() throws {
+        for dark in [false, true] {
+            reader.interrupt()
+            let row = [lines[0]]
+            let first = try commit(routed(renderChatFixture(row, header: room, hide: 0, dark: dark)))
+            let revealed = try commit(routed(renderChatFixture(row, header: room, offset: -32, dark: dark)))
+            XCTAssertEqual((revealed[0]["context"] as? Event)?["sender_evidence"] as? String, "later_label")
+            XCTAssertEqual((first[0]["provenance"] as? Event)?["source_id"] as? String,
+                           (revealed[0]["provenance"] as? Event)?["source_id"] as? String)
+            let hidden = try commit(routed(renderChatFixture(row, header: room, hide: 0, dark: dark)))
+            XCTAssertEqual(hidden[0]["actor"] as? String, "Quartz")
+            guard case .noHeader = try routed(renderChatFixture(row, header: nil, dark: dark)) else {
+                return XCTFail("One message cannot prove a missing group title")
+            }
+        }
+    }
+
+    func testSingleBubbleNeverUsesATinyReplyBigJumpOrChangedAvatarAsProof() throws {
+        for (body, delta, flipped) in [("Yep", 0, false), (lines[0], 360, false), (lines[0], 12, true)] {
+            reader.interrupt()
+            _ = try commit(routed(renderChatFixture([body], header: room)))
+            let now = try commit(routed(renderChatFixture([body], header: room, offset: delta, hide: 0,
+                                                          alternate: flipped ? 0 : nil)))
+            XCTAssertEqual(now[0]["actor"] as? String, "peer")
+            XCTAssertEqual((now[0]["context"] as? Event)?["sender_evidence"] as? String, "unknown")
+        }
+    }
+
+    func testExpiredTitleRecoveryIsNeverSubmittedToDelayedDelivery() async throws {
+        var t = 400.0
+        reader.uptime = { t }
+        let viewport = try renderChatFixture(Array(lines.prefix(2)), header: room)
+        _ = try commit(routed(viewport))
+        t += 3
+        try await acceptGap(renderChatFixture(lines, header: nil))
+        t += 3
+        let prepared = try routed(viewport)
+        // Release the original proof before a busy delivery queue opens.
+        t += 15
+        var checks = 0
+        let result = await reader.acknowledge(("delayed", prepared), window: 8, generation: reader.epoch,
+                                              permitted: { checks += 1; return true })
+        XCTAssertNil(result)
+        XCTAssertEqual(checks, 1, "Should reject before EngineManager is invoked")
+    }
 }

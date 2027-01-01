@@ -614,19 +614,29 @@ final class EngineManager: @unchecked Sendable {
         guard LocalHub.endpoint(baseURL.absoluteString) != nil,
               !CaptureBoundary.paused(in: dataDir), permitted() else { return nil }
         let fresh = candidates.filter { event in
+            // An edit addresses an exact prior receipt. A matching banner
+            // or a different bubble with the same phrase cannot veto it.
+            if (event["context"] as? [String: Any])?["sender_evidence"] as? String == "later_label" { return true }
             guard let message = MessageSignature(event) else { return true }
             let duplicate = shouldSkipAsDuplicate(sid: message.key, text: message.text, incomingKind: message.kind)
             if duplicate { health?.recordDuplicate(message.kind == "visible_message" ? .ocr : .notification) }
             return !duplicate
         }
-        let plan = revisions.prepare(fresh, controls: ChatControlStamp(in: dataDir))
+        let controls = ChatControlStamp(in: dataDir)
+        let plan = revisions.prepare(fresh, controls: controls)
         var created = 0
         if !plan.ordinary.isEmpty {
-            guard let count = await post(plan.ordinary, while: permitted) else { return nil }
+            guard let count = await post(plan.ordinary, while: permitted, plan: plan, controls: controls) else { return nil }
             created = count
         }
         if !plan.changes.isEmpty {
-            guard let count = await post(plan.changes, while: permitted, revisionsOnly: true) else { return nil }
+            guard !Task.isCancelled, permitted(), controls == ChatControlStamp(in: dataDir) else { return nil }
+            guard revisions.reserveChanges(plan) else {
+                health?.recordDeliveryFailure(code: "sender_revision_unavailable")
+                return nil
+            }
+            guard let count = await post(plan.changes, while: permitted, plan: plan, controls: controls,
+                                         revisionsOnly: true) else { return nil }
             created += count
         }
         guard !plan.unavailable else {
@@ -637,13 +647,20 @@ final class EngineManager: @unchecked Sendable {
     }
 
     private func post(_ events: [[String: Any]], while permitted: () -> Bool,
+                      plan: SenderRevisions.Plan, controls: ChatControlStamp?,
                       revisionsOnly: Bool = false, retry: Bool = true) async -> Int? {
-        guard !Task.isCancelled, !CaptureBoundary.paused(in: dataDir), permitted() else { return nil }
+        func unsent() -> Int? {
+            // A previous attempt might already have reached the Hub.
+            if retry { revisions.releaseUnsent(plan, changes: revisionsOnly) }
+            return nil
+        }
+        guard !Task.isCancelled, !CaptureBoundary.paused(in: dataDir), permitted(),
+              controls == ChatControlStamp(in: dataDir) else { return unsent() }
         let url = baseURL.appendingPathComponent("api/v2/events/batch")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        guard let body = try? JSONSerialization.data(withJSONObject: ["events": events]) else { return nil }
+        guard let body = try? JSONSerialization.data(withJSONObject: ["events": events]) else { return unsent() }
         req.httpBody = body
         do {
             let (data, resp) = try await session.data(for: req)
@@ -652,10 +669,11 @@ final class EngineManager: @unchecked Sendable {
                 return nil
             }
             guard (200...299).contains(http.statusCode) else {
-                // An unsuccessful pass breaks continuity. Retry only the
-                // exact, reserved local revision once while still permitted.
-                if revisionsOnly && retry && http.statusCode == 503 {
-                    return await post(events, while: permitted, revisionsOnly: true, retry: false)
+                // Busy responses at either step can otherwise break the
+                // sequence. Retry identical IDs once, rechecking controls.
+                if retry && http.statusCode == 503 && plan.hasSenderWork {
+                    return await post(events, while: permitted, plan: plan, controls: controls,
+                                      revisionsOnly: revisionsOnly, retry: false)
                 }
                 health?.recordDeliveryFailure(code: "http_\(http.statusCode)")
                 return nil
@@ -678,6 +696,10 @@ final class EngineManager: @unchecked Sendable {
             return count
         } catch {
             health?.recordDeliveryFailure(code: "network_error")
+            if let failure = error as? URLError,
+               [.badURL, .unsupportedURL, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
+                .notConnectedToInternet].contains(failure.code) { return unsent() }
+            // A timed-out request or a lost response might have committed.
             return nil
         }
     }

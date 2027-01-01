@@ -27,6 +27,10 @@ struct VisibleChat {
         let firstBox: CGRect
         let plain: Bool
         let avatar: NativeWeChatOCRSensor.PeerAvatar?
+        // The first line locates a scroll. The entire occupied interval is
+        // needed to distinguish a new message from a clipped line of an old one.
+        var fullBox: CGRect? = nil
+        var touchesBoundary = false
 
         var context: Event {
             get { event["context"] as? Event ?? [:] }

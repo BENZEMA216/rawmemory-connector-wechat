@@ -302,7 +302,7 @@ extension NativeWeChatOCRSensor {
                                         inputFloor: inputFloor, nativeTitle: genericTitle ? nil : windowTitle)
             guard let header else {
                 return try holdMissingTitle(image, proof: proof, paneLeft: paneLeft, inputFloor: inputFloor,
-                    policy: policy, miss: miss ?? .unreadable)
+                    policy: policy, miss: miss ?? .unreadable, nativeTitle: genericTitle ? nil : windowTitle)
             }
             guard var built = try readChat(
                 image,

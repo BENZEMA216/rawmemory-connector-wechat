@@ -25,6 +25,7 @@ def verify(root: Path, binary: Path) -> None:
 
     def scene(action: str) -> None:
         data = root / action
+        expected = {"single": 1, "mixedRetry": 4}.get(action, 3)
         store = HubStore(data)
         app = create_workbench_app(data, enable_plugin_scheduler=False, allow_collector_probes=False)
         client = TestClient(app)
@@ -40,7 +41,9 @@ def verify(root: Path, binary: Path) -> None:
                 for event in events:
                     event["device_id"] = "test-mac"
                 deliveries.append(events)
-                if action == "retry" and len(deliveries) == 2:
+                if (action in ("retry", "mixedRetry") and len(deliveries) == 2) or (
+                    action == "busyInitial" and len(deliveries) == 1
+                ):
                     self.send_error(503)
                     return
                 body = {"events": events}
@@ -60,7 +63,7 @@ def verify(root: Path, binary: Path) -> None:
 
         def update_check() -> str:
             rows = store.list_raw(agent=False, sources=["wechat"])
-            assert len(rows) == 3
+            assert len(rows) == expected
             candidate, = [r for r in rows if r["body_text"] == "First sample ready"]
             assert candidate["actor"] == "Quartz"
             assert candidate["context"]["sender_evidence"] == "later_label"
@@ -85,18 +88,26 @@ def verify(root: Path, binary: Path) -> None:
                     assert len(store.list_raw(agent=False, sources=["wechat"])) == 3
                 else:
                     invoke(action)
-                if action in ("name", "retry"):
-                    assert len(replies) == 2 and replies[1]["created"] == 0 and replies[1]["updated"] == 1
-                    assert replies[0]["event_ids"][0] == replies[1]["event_ids"][0] == update_check()
+                if action in ("name", "retry", "priorBanner", "priorBubble", "busyInitial", "mixedRetry", "single"):
+                    assert len(replies) == (3 if action == "mixedRetry" else 2)
+                    assert replies[-1]["created"] == 0 and replies[-1]["updated"] == 1
+                    assert replies[0]["event_ids"][0] == replies[-1]["event_ids"][0] == update_check()
+                    if action == "mixedRetry":
+                        assert len(deliveries) == 4 and deliveries[1] == deliveries[2]
+                        assert replies[1]["created"] == 1
+                    if action == "busyInitial":
+                        assert len(deliveries) == 3 and deliveries[0] == deliveries[1]
                     assert deliveries[0][0]["provenance"]["source_id"] == deliveries[-1][0]["provenance"]["source_id"]
                     assert not any("avatar" in k for batch in deliveries for e in batch for k in e["context"])
-                    invoke("revisit")
+                    if action != "single":
+                        invoke("revisit")
                     rid = update_check()
                     store.rebuild_from_l0()
                     assert update_check() == rid
                     store.delete_raw(rid)
-                    invoke("revisit")
-                    assert len(store.list_raw(agent=False, sources=["wechat"])) == 2
+                    if action != "single":
+                        invoke("revisit")
+                    assert len(store.list_raw(agent=False, sources=["wechat"])) == expected - 1
                 if action == "existing":
                     assert len(deliveries) == 1 and replies[0]["existing"] == 3
                     assert any(r["actor"] == "peer" for r in store.list_raw(agent=False, sources=["wechat"]))
@@ -115,7 +126,8 @@ def verify(root: Path, binary: Path) -> None:
         store.close()
         print(f"{action} OK", flush=True)
 
-    for action in ("withdraw", "pause", "name", "retry", "existing", "title", "switch"):
+    for action in ("withdraw", "pause", "name", "retry", "existing", "title", "switch",
+                   "priorBanner", "priorBubble", "busyInitial", "mixedRetry", "single"):
         scene(action)
 
 
