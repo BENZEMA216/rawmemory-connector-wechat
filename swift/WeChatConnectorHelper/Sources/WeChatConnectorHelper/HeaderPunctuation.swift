@@ -11,18 +11,30 @@ extension NativeWeChatOCRSensor {
         private let width: Int
         private let rows: Range<Int>
         private let runs: [CGRect]
+        private let contrast: Int
 
         init(gray: [UInt8], background: UInt8, width: Int) {
             self.gray = gray
             self.width = width
             bg = Int(background)
             rows = 8..<max(8, gray.count / width - 4)
+            // A dim or inactive title can be readable by Vision but have
+            // no pixel above a fixed threshold. Estimate the text contrast
+            // near the start of the title, away from the toolbar and border.
+            var peak = 0
+            for row in rows {
+                let start = row * width
+                for i in (start + 4)..<(start + max(4, min(width - 1, 320))) {
+                    peak = max(peak, abs(Int(gray[i]) - bg))
+                }
+            }
+            contrast = min(95, max(14, peak * 2 / 5))
             // Projecting onto x joins a dot to the arms of a letter like
             // 'x'. Four-connected ink keeps the two actual glyphs apart.
             var ink = [Bool](repeating: false, count: gray.count)
             for row in rows {
                 for i in (row * width + 1)..<((row + 1) * width - 1) {
-                    ink[i] = abs(Int(gray[i]) - bg) >= 95
+                    ink[i] = abs(Int(gray[i]) - bg) >= contrast
                 }
             }
             var boxes: [CGRect] = [], stack: [Int] = []
@@ -70,18 +82,41 @@ extension NativeWeChatOCRSensor {
             var fill = 0
             for y in Int(line.minY)..<Int(line.maxY) {
                 if y >= Int(dot.minY), y < Int(dot.maxY) {
-                    for i in Int(dot.minX)..<Int(dot.maxX) where abs(Int(gray[y * width + i]) - bg) >= 95 {
+                    for i in Int(dot.minX)..<Int(dot.maxX) where abs(Int(gray[y * width + i]) - bg) >= contrast {
                         fill += 1
                     }
-                } else if abs(Int(gray[y * width + x]) - bg) >= 95 { return false }
+                } else if abs(Int(gray[y * width + x]) - bg) >= contrast { return false }
             }
             return fill * 5 >= Int(dot.width * dot.height) * 3
         }
 
-        func checkingDots(in title: String) -> String? {
-            guard let line = textBox else { return title }
+        private func glyphMatch(_ title: String) -> HeaderGlyphMatch? {
+            HeaderGlyphMatch.read(title, boxes: runs, gray: gray, stride: width,
+                                  background: bg, threshold: contrast)
+        }
+
+        func confirmedShortLatin(_ item: ObsItem) -> String? {
+            guard runs.count == 3, item.confidence >= 0.30, item.text.count <= 3,
+                  let line = textBox, line.minX < CGFloat(width) * 0.30, line.maxX < CGFloat(width) * 0.96,
+                  let match = glyphMatch(item.text), match.hasDot, match.originalLength == item.text.count else { return nil }
+            // The connected-component pass ignores hairlines. Even a single
+            // extra stroke disqualifies a short, low-confidence recovery.
+            for row in rows {
+                for x in 1..<(width - 1) where x < Int(line.minX) || x >= Int(line.maxX) {
+                    if abs(Int(gray[row * width + x]) - bg) >= contrast { return nil }
+                }
+            }
+            return match.prefix
+        }
+
+        func checkingDots(in original: String) -> String? {
+            guard let line = textBox else { return nil }
+            let match = glyphMatch(original)
+            let title = match.map { $0.prefix + original.dropFirst($0.originalLength) } ?? original
+            let confirmedDot = match?.hasDot == true
             var dots: [(x: CGFloat, diameter: CGFloat, gap: CGFloat)] = []
             for dot in runs where (3...12).contains(dot.height) && (3...12).contains(dot.width) {
+                if confirmedDot, dot == runs[1] { continue }
                 guard abs(dot.height - dot.width) <= 1, dot.height <= 0.42 * line.height,
                       abs(dot.midY - line.midY) <= 0.17 * line.height,
                       dot.minX > line.minX, dot.maxX < line.maxX, isolated(dot, line: line),
@@ -93,22 +128,17 @@ extension NativeWeChatOCRSensor {
                 dots.append(((dot.midX - line.minX) / line.width, diameter, right.minX - left.maxX))
             }
             if dots.isEmpty { return title }
-            guard dots.count == 1, title.count <= 160 else {
-                return title.filter(ChatAmbientPolicy.middleDots.contains).count == dots.count ? title : nil
-            }
-            let dot = dots[0]
+            guard dots.count <= 16, title.count <= 160 else { return nil }
             // Measure the existing text once. Only change a separator or
             // insert at a glyph boundary. Never replace a letter or digit.
             let attributed = NSAttributedString(string: title, attributes: [.font: NSFont.systemFont(ofSize: 32, weight: .medium)])
             let text = CTLineCreateWithAttributedString(attributed)
             let width = CTLineGetTypographicBounds(text, nil, nil, nil)
             guard width > 0 else { return nil }
-            let target = width * dot.x
             // Use advances instead of the tallest character. Parentheses
             // and descenders can add a quarter to the line's ink height.
             let em = 32 * line.width / width
-            let mark: Character = dot.gap >= 0.8 * em ? "・" : (dot.diameter < 0.195 * em ? "·" : "•")
-            var best: (range: Range<String.Index>, distance: CGFloat)?
+            var sites: [(range: Range<String.Index>, center: CGFloat)] = []
             for index in title.indices.dropFirst() {
                 let ch = title[index]
                 let separator = ChatAmbientPolicy.middleDots.contains(ch) || ch == "." || ch == "-" || ch == " "
@@ -116,24 +146,42 @@ extension NativeWeChatOCRSensor {
                 let end = separator ? title.index(after: index) : index
                 let a = CTLineGetOffsetForStringIndex(text, index.utf16Offset(in: title), nil)
                 let b = CTLineGetOffsetForStringIndex(text, end.utf16Offset(in: title), nil)
-                let distance = abs(target - (a + b) / 2)
-                if distance < (best?.distance ?? 10) { best = (index..<end, distance) }
+                sites.append((index..<end, (a + b) / 2))
             }
-            guard let best, best.range.upperBound < title.endIndex else { return nil }
-            let revised = title.replacingCharacters(in: best.range, with: String(mark))
-            guard revised.filter(ChatAmbientPolicy.middleDots.contains).count == dots.count else { return nil }
+            // A small middle dot surrounded by spaces has a wide advance,
+            // but remains smaller than a full-width dot. Use the actual
+            // ink first. Map multiple dots in order in the original string.
+            var revised = ""
+            var from = title.startIndex
+            for dot in dots {
+                let target = width * dot.x
+                guard let best = sites.min(by: { abs(target - $0.center) < abs(target - $1.center) }),
+                      abs(target - best.center) < 10,
+                      best.range.lowerBound > from, best.range.upperBound < title.endIndex else { return nil }
+                let small = dot.diameter < 0.195 * min(em, 1.05 * line.height)
+                let mark: Character = small ? "·" : (dot.gap >= 0.8 * em ? "・" : "•")
+                revised += title[from..<best.range.lowerBound]
+                revised.append(mark)
+                from = best.range.upperBound
+            }
+            revised += title[from...]
+            let extra = confirmedDot && match?.prefix.contains(where: ChatAmbientPolicy.middleDots.contains) == true
+            guard revised.filter(ChatAmbientPolicy.middleDots.contains).count == dots.count + (extra ? 1 : 0) else { return nil }
             return revised
         }
 
         /// The stroke can overlap its neighbours in x, so track the isolated
         /// ink across successive rows instead of splitting at blank columns.
-        var hasBackslash: Bool {
-            guard let first = runs.first, let last = runs.last else { return false }
-            let start = max(1, Int(first.minX) + 6)
-            let end = min(Int(last.maxX) - 6, start + 420)
-            guard start < end else { return false }
+        var backslashPosition: CGFloat? {
+            guard let line = textBox else { return nil }
+            let start = max(1, Int(line.minX) + 6)
+            // Parentheses in a large member count have a diagonal segment.
+            // Require a nearly full-height stroke with text to its right.
+            let end = min(Int(line.maxX - line.height * 0.7), start + 420)
+            guard start < end else { return nil }
+            let minimum = max(18, Int(ceil(line.height * 0.70)))
             func ink(_ x: Int, _ y: Int) -> Bool {
-                abs(Int(gray[y * width + x]) - bg) >= 78
+                abs(Int(gray[y * width + x]) - bg) >= contrast
             }
             for y in rows where y + 19 <= rows.upperBound {
                 for x in start..<end where ink(x, y) && !ink(x - 1, y) {
@@ -148,10 +196,12 @@ extension NativeWeChatOCRSensor {
                               abs(Double(left - x) - 0.24 * Double(height)) <= 1.7 else { break }
                         height += 1
                     }
-                    if height >= 19, left - x >= 4 { return true }
+                    if height >= minimum, left - x >= 4 {
+                        return (CGFloat(x + left + stroke) / 2 - line.minX) / line.width
+                    }
                 }
             }
-            return false
+            return nil
         }
 
         func tightCrop(_ image: CGImage) -> CGImage? {
@@ -178,8 +228,8 @@ extension NativeWeChatOCRSensor {
             guard [left, right].allSatisfy({ !$0.isNull && $0.height >= 0.70 * line.height &&
                 (0.65...1.28).contains($0.width / line.height) }),
                 runs.allSatisfy({ $0 == dot || left.contains($0) || right.contains($0) }) else { return nil }
-            if right.minX - left.maxX > line.height * 0.9 { return "・" }
-            return dot.width + dot.height < line.height * 0.43 ? "·" : "•"
+            if dot.width + dot.height < line.height * 0.43 { return "·" }
+            return right.minX - left.maxX > line.height * 0.9 ? "・" : "•"
         }
     }
 
@@ -222,24 +272,40 @@ extension NativeWeChatOCRSensor {
             String(input.prefix { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "\\" || $0 == "|") })
         }
         let original = latinPrefix(title)
-        guard original.count >= 3, marks.hasBackslash else { return title }
+        guard original.count >= 3, let position = marks.backslashPosition else { return title }
+        func corrected(_ latin: String) -> String? {
+            let parts = latin.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\\" || $0 == "|" })
+            guard parts.count == 2, let left = parts.first, let right = parts.last,
+                  !left.isEmpty, right.count >= 2,
+                  original.lowercased().hasPrefix(left.lowercased()), original.lowercased().hasSuffix(right.lowercased()),
+                  original.count >= left.count + right.count else { return nil }
+            let middle = original.dropFirst(left.count).dropLast(right.count)
+            guard middle.count <= 1 || middle == "\\|" || middle == "|\\" else { return nil }
+            let result = String(left) + "\\" + right + title.dropFirst(original.count)
+            // A bar-shaped OCR token is ambiguous. Its position must agree
+            // with the diagonal in the image, including for joined glyphs.
+            let text = CTLineCreateWithAttributedString(NSAttributedString(
+                string: result, attributes: [.font: NSFont.systemFont(ofSize: 32, weight: .medium)]))
+            let x = position * CTLineGetTypographicBounds(text, nil, nil, nil)
+            let a = CTLineGetOffsetForStringIndex(text, left.count, nil)
+            let b = CTLineGetOffsetForStringIndex(text, left.count + 1, nil)
+            return abs(x - (a + b) / 2) <= 8 ? result : nil
+        }
+        if original.contains("\\"), let confirmed = corrected(original) { return confirmed }
         guard !isPaused(), !Task.isCancelled, let clip = marks.tightCrop(image) else { return nil }
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["en-US", "zh-Hans"]
-        request.usesLanguageCorrection = false
-        try VNImageRequestHandler(cgImage: clip, options: [:]).perform([request])
-        guard !isPaused(), !Task.isCancelled,
-              let first = request.results?.min(by: { $0.boundingBox.minX < $1.boundingBox.minX }),
-              let recognized = first.topCandidates(1).first else { return nil }
-        let latin = latinPrefix(recognized.string)
-        if latin == original, latin.contains("\\") { return title }
-        let parts = latin.split(separator: "\\", omittingEmptySubsequences: false)
-        guard parts.count == 2, let left = parts.first, let right = parts.last,
-              !left.isEmpty, right.count >= 2, original.hasPrefix(left), original.hasSuffix(right),
-              original.count >= left.count + right.count else { return nil }
-        let middle = original.dropFirst(left.count).dropLast(right.count)
-        guard middle.count <= 1 || middle == "\\|" || middle == "|\\" else { return nil }
-        return latin + title.dropFirst(original.count)
+        for scale in 1...2 {
+            guard !isPaused(), !Task.isCancelled,
+                  let input = scale == 1 ? clip : upscaleAndPadTile(clip, bgGray: 0, padX: 0, padY: 0) else { return nil }
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.recognitionLanguages = ["en-US", "zh-Hans"]
+            request.usesLanguageCorrection = false
+            try VNImageRequestHandler(cgImage: input, options: [:]).perform([request])
+            guard !isPaused(), !Task.isCancelled else { return nil }
+            if let first = request.results?.min(by: { $0.boundingBox.minX < $1.boundingBox.minX }),
+               let recognized = first.topCandidates(1).first,
+               let result = corrected(latinPrefix(recognized.string)) { return result }
+        }
+        return nil
     }
 }

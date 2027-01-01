@@ -290,10 +290,13 @@ extension NativeWeChatOCRSensor {
             guard let verified = try checkingPunctuation(label, image: cropped, marks: marks) else { return (nil, .punctuation) }
             let key = ChatAmbientPolicy.canonicalSessionKey(for: verified)
             if let other, other != label {
-                guard let checked = marks.checkingDots(in: other),
+                // At different scales the same diagonal can look like
+                // a letter or disappear. Test both reads against the ink.
+                guard let checked = try checkingPunctuation(other, image: cropped, marks: marks),
                       ChatAmbientPolicy.canonicalSessionKey(for: checked) == key else { return (nil, .disagreement) }
             }
-            let inferred = verified != label || verified.contains(where: ChatAmbientPolicy.middleDots.contains)
+            let inferred = verified != label || verified.contains("\\") ||
+                verified.contains(where: ChatAmbientPolicy.middleDots.contains)
             return (ChatHeader(label: verified, bodyTop: bodyTop, inferredSeparator: inferred), nil)
         }
 
@@ -314,6 +317,11 @@ extension NativeWeChatOCRSensor {
         let obs1 = try runHeaderTiles(cropped, tiles: tiles, bgGray: ink.bgGray, upscalePad: false)
         if let label = evaluate(obs1, minLongConfidence: 0.35) {
             return try accepted(label)
+        }
+
+        if !isPaused(), !Task.isCancelled, tiles.count == 1, obs1.count == 1, let item = obs1.first,
+           let name = marks.confirmedShortLatin(item) {
+            return (ChatHeader(label: name, bodyTop: bodyTop, inferredSeparator: true), nil)
         }
 
         // On an ultrawide strip Vision can return no boxes at all for a

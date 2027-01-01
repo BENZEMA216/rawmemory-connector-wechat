@@ -13,7 +13,7 @@ final class HeaderControlTests: XCTestCase {
 
     private func scene(dark: Bool, width: Int = 1250, symbol: String? = nil, size: Int = 31,
                        toolbar: Bool = false, suffix: String = "", title: String? = nil,
-                       suffixX: CGFloat? = nil) throws -> CGImage {
+                       suffixX: CGFloat? = nil, fontSize: CGFloat = 32, titleGray: CGFloat? = nil) throws -> CGImage {
         let height = 940
         let ctx = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
@@ -29,7 +29,7 @@ final class HeaderControlTests: XCTestCase {
         @discardableResult
         func text(_ s: String, _ x: CGFloat, _ y: CGFloat, _ color: NSColor) -> CGFloat {
             let line = NSAttributedString(string: s, attributes: [
-                .font: NSFont.systemFont(ofSize: 32, weight: .medium), .foregroundColor: color
+                .font: NSFont.systemFont(ofSize: fontSize, weight: .medium), .foregroundColor: color
             ])
             line.draw(at: CGPoint(x: x, y: CGFloat(height) - y - line.size().height))
             return x + ceil(line.size().width)
@@ -42,7 +42,7 @@ final class HeaderControlTests: XCTestCase {
             let h = side * symbol.size.height / symbol.size.width
             symbol.draw(in: NSRect(x: x, y: CGFloat(height - 55) - h / 2, width: side, height: h))
         }
-        let end = text(title ?? "\(group) (27)", 48, 34, fg)
+        let end = text(title ?? "\(group) (27)", 48, 34, titleGray.map { NSColor(calibratedWhite: $0, alpha: 1) } ?? fg)
         if let symbol { try stamp(symbol, end + 14, CGFloat(size)) }
         if !suffix.isEmpty { text(suffix, suffixX ?? (end + 14 + (symbol == nil ? 0 : CGFloat(size + 10))), 34, muted) }
         if toolbar {
@@ -120,6 +120,83 @@ final class HeaderControlTests: XCTestCase {
                 XCTAssertEqual(parsed.map { ChatAmbientPolicy.canonicalSessionKey(for: $0.label) },
                                ChatAmbientPolicy.canonicalSessionKey(for: title), "\(title) \(width)")
             }
+        }
+    }
+
+    func testLargeGroupCountIsNotADiagonalStroke() throws {
+        for dark in [true, false] {
+            for title in ["Blue / Pink (15)", "Chemistry v2.1 (36)", "HKtPlan-读书室 (32)"] {
+                let img = try scene(dark: dark, width: 2310, title: title, fontSize: 38)
+                let hdr = try sensor.readChatHeader(img, paneLeft: 0)
+                XCTAssertEqual(hdr.map { ChatAmbientPolicy.canonicalSessionKey(for: $0.label) },
+                               ChatAmbientPolicy.canonicalSessionKey(for: title), title)
+                XCTAssertTrue(hdr.map { ChatAmbientPolicy.chatTitle($0.label).hasCount } == true)
+            }
+        }
+    }
+
+    func testSmallDiagonalAndVerticalLetterAreDisambiguated() throws {
+        for title in [#"B\mLake-春季摄影社 (11)"#, #"K\wCamp-小组会议 (13)"#, #"R\bNote-画册讨论 (38)"#] {
+            for dark in [false, true] {
+                let frame = try scene(dark: dark, title: title, fontSize: 28)
+                let hdr = try sensor.readChatHeader(frame, paneLeft: 0)
+                XCTAssertEqual(hdr.map { ChatAmbientPolicy.canonicalSessionKey(for: $0.label) },
+                               ChatAmbientPolicy.canonicalSessionKey(for: title), "\(title) \(dark)")
+            }
+        }
+    }
+
+    func testSpacedAndRepeatedDotsKeepTheRightRoom() throws {
+        for dark in [false, true] {
+            for title in ["项目 · 讨论", "Alpha · Beta", "Alpha·Beta·Gamma", "2026·研发·核心 (12)"] {
+                let img = try scene(dark: dark, title: title)
+                let hdr = try sensor.readChatHeader(img, paneLeft: 0)
+                XCTAssertEqual(hdr.map { ChatAmbientPolicy.canonicalSessionKey(for: $0.label) },
+                               ChatAmbientPolicy.canonicalSessionKey(for: title), "\(title) \(dark)")
+                let other = title.replacingOccurrences(of: "·", with: "・")
+                let policy = ChatAmbientPolicy(allowSessions: [ChatAmbientPolicy.canonicalSessionID(for: other)])
+                XCTAssertNil(try sensor.recognizeChat(img, paneLeft: 0, inputFloor: 0.2, window: 7,
+                                                     windowTitle: nil, policy: policy)?.0)
+            }
+        }
+    }
+
+    func testDimDotCannotSelectAnAllowedPlainName() throws {
+        for dark in [false, true] {
+            let img = try scene(dark: dark, title: "Alpha·Beta", titleGray: dark ? 0.42 : 0.62)
+            let hdr = try sensor.readChatHeader(img, paneLeft: 0)
+            XCTAssertEqual(hdr.map { ChatAmbientPolicy.canonicalSessionKey(for: $0.label) }, "alpha·beta")
+            let policy = ChatAmbientPolicy(allowSessions: [ChatAmbientPolicy.canonicalSessionID(for: "AlphaBeta")])
+            XCTAssertNil(try sensor.recognizeChat(img, paneLeft: 0, inputFloor: 0.2, window: 3,
+                                                 windowTitle: nil, policy: policy)?.0)
+        }
+        let blank = Sensor.HeaderPunctuation(gray: Array(repeating: 240, count: 120 * 80), background: 240, width: 120)
+        XCTAssertNil(blank.checkingDots(in: "AlphaBeta"))
+    }
+
+    func testSmallLatinShapesCannotSelectAnotherGroup() throws {
+        for dark in [false, true] {
+            for (name, other) in [("BIood-Test (27)", "Blood-Test"), ("Blood-Test (27)", "BIood-Test"),
+                                  ("g.y 讨论组 (6)", "gy 讨论组"), ("p.q", "b·d"), ("p·q", "b·d")] {
+                let img = try scene(dark: dark, title: name)
+                let header = try sensor.readChatHeader(img, paneLeft: 0)
+                XCTAssertEqual(header.map { ChatAmbientPolicy.canonicalSessionKey(for: $0.label) },
+                               ChatAmbientPolicy.canonicalSessionKey(for: name), "\(name) \(dark)")
+                let policy = ChatAmbientPolicy(allowSessions: [ChatAmbientPolicy.canonicalSessionID(for: other)])
+                XCTAssertNil(try sensor.recognizeChat(img, paneLeft: 0, inputFloor: 0.2, window: 4,
+                                                     windowTitle: nil, policy: policy)?.0)
+            }
+        }
+    }
+
+    func testTwoScaleDiagonalWithDifferentMissingGlyphs() throws {
+        let name = #"H\tPlan-读书室 (32)"#
+        for w in [1260, 2140] {
+            let img = try scene(dark: true, width: w, title: name, fontSize: 28)
+            let header = try XCTUnwrap(sensor.readChatHeader(img, paneLeft: 0))
+            XCTAssertEqual(ChatAmbientPolicy.canonicalSessionKey(for: header.label),
+                           ChatAmbientPolicy.canonicalSessionKey(for: name))
+            XCTAssertTrue(header.inferredSeparator)
         }
     }
 
