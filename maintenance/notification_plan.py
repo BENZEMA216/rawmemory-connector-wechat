@@ -1,0 +1,350 @@
+"""Match the local notification window to active, withdrawn and already-archived receipts."""
+
+from __future__ import annotations
+
+import datetime as dt
+import re
+import sqlite3
+from collections import defaultdict
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+
+import notification_source as source
+from context_hub import replay_guards
+from context_hub.raw_log import RawLog
+
+HOUR = 3_600_000
+DAY = 24 * HOUR
+CONNECTOR = "wechat-notification"
+MODE = "macos_notification_center_local_recovery"
+PREFIX = "wechat:notification-history:"
+
+
+def native_id(notice):
+    return PREFIX + notice.native
+
+
+def fingerprint(s, length=20):
+    return sha256(s.encode()).hexdigest()[:length]
+
+
+def day(at):
+    return dt.datetime.fromtimestamp(at / 1000, dt.UTC).strftime("%Y%m%d")
+
+
+def path_to_session(sid, aliases):
+    path = []
+    while sid:
+        if sid in path or len(path) >= 32:
+            return ()
+        path.append(sid)
+        if sid not in aliases or aliases[sid] == sid:
+            return tuple(path)
+        sid = aliases[sid]
+    return ()
+
+
+def canonical(sid, aliases):
+    route = path_to_session(sid, aliases)
+    return route[-1] if route else sid
+
+
+def binding(notice, policy):
+    n = source.display(notice.title)
+    aliases = policy["bindings"]
+    original = source.sid(n)
+    keys = {original, source.key(n), source.compact_mixed(n), n}
+    routes = [path_to_session(k, aliases) for k in keys if k in aliases] or [(original,)]
+    if not all(routes) or len({p[-1] for p in routes}) != 1:
+        return None
+    session = routes[0][-1]
+    if not re.fullmatch(r"[\w:.-]{1,180}", session):
+        return None
+    name = policy["names"].get(session) or n
+    keys.update(x for route in routes for x in route)
+    if any(source.key(x) in policy["excluded"] for x in keys | {notice.title, name}):
+        return None
+    if name != n and source.blocked(source.Notice("", 0, name, notice.body), notice.body):
+        return None
+    return session, name
+
+
+@dataclass(repr=False)
+class Existing:
+    at: int
+    text: str
+    deleted: bool
+    recall: bool
+    self_sent: bool
+    actor: str
+    banner: str | None
+
+
+class History:
+    def __init__(self, root: Path, db: sqlite3.Connection, notices, policy):
+        self.aliases = policy["bindings"]
+        self.identities = defaultdict(set)
+        self.items = defaultdict(list)
+        self.native = set()
+        self.current = set()
+        self.removed = set()
+        self.recalled = set()
+        self.groups = set()
+        self.deliveries = defaultdict(list)
+        for notice in notices:
+            if not notice.skip and not any(a <= notice.time < b for a, b in policy["windows"]):
+                self.deliveries[(notice.title, notice.body)].append(notice)
+        if not notices:
+            return
+        start = min(x.time for x in notices) - HOUR
+        end = max(x.time for x in notices) + HOUR
+        for s, name, grouped in db.execute("""
+            SELECT DISTINCT json_extract(event_json,'$.context.session_id'),
+                            json_extract(event_json,'$.context.session_name'),
+                            json_extract(event_json,'$.context.is_group')
+              FROM raw_events WHERE source='wechat' AND deleted=0
+               AND kind IN ('message','notification_message','visible_message')
+               AND json_valid(event_json)
+        """):
+            if isinstance(s, str) and s and isinstance(name, str) and name:
+                session = canonical(s, self.aliases)
+                self.identities[source.key(name)].add(session)
+                if grouped == 1:
+                    self.groups.add(session)
+        log = RawLog(root / "raw", create=False)
+        if log.tombstones_path.exists():
+            source.local_file(log.tombstones_path)
+        deleted = log.deleted_ids()
+        for r in db.execute(
+            """
+            SELECT id, t_start, source_id, kind, deleted, body_text, actor, valid_until,
+                   json_extract(event_json,'$.context.session_id') AS session,
+                   json_extract(event_json,'$.context.session_name') AS name,
+                   json_extract(event_json,'$.context.recalled') AS recalled,
+                   json_extract(event_json,'$.context.bubble_side') AS side,
+                   json_extract(event_json,'$.context.is_group') AS grouped,
+                   json_extract(event_json,'$.context.message_state') AS state
+              FROM raw_events WHERE source='wechat' AND t_start BETWEEN ? AND ?
+                AND kind IN ('message','notification_message','visible_message')
+        """,
+            (start, end),
+        ):
+            self.native.add(r["source_id"])
+            removed = r["deleted"] or r["id"] in deleted or r["valid_until"] is not None
+            (self.removed if removed else self.current).add(r["source_id"])
+            self.add(
+                r["t_start"],
+                r["session"],
+                r["name"],
+                r["body_text"],
+                r["actor"],
+                removed,
+                r["recalled"] or r["state"] == "recalled",
+                r["side"] == "self",
+                r["grouped"],
+                r["source_id"] if r["kind"] == "notification_message" else None,
+            )
+        # After a cold rebuild a withdrawn row can be absent from the active index.
+        # Match only the relevant days in the immutable WeChat stream.
+        for bucket in range(start // DAY, end // DAY + 1):
+            folder = dt.datetime.fromtimestamp(bucket * 86400, dt.UTC).strftime("%Y/%m/%d")
+            path = log.root / folder / "wechat.jsonl"
+            if not path.exists() and not path.is_symlink():
+                continue
+            source.local_file(path)
+            for entry in log._records(path):
+                if entry.get("source") != "wechat" or entry.get("kind") not in {
+                    "message",
+                    "notification_message",
+                    "visible_message",
+                }:
+                    continue
+                t = entry["t_start"]
+                if not start <= t <= end:
+                    continue
+                ctx = entry.get("context") or {}
+                self.native.add(entry["provenance"]["source_id"])
+                if entry["id"] in deleted:
+                    self.removed.add(entry["provenance"]["source_id"])
+                self.add(
+                    t,
+                    ctx.get("session_id"),
+                    ctx.get("session_name"),
+                    entry.get("content", {}).get("text"),
+                    entry.get("actor"),
+                    entry["id"] in deleted,
+                    ctx.get("recalled") or ctx.get("message_state") == "recalled",
+                    ctx.get("bubble_side") == "self",
+                    ctx.get("is_group"),
+                    entry["provenance"]["source_id"] if entry["kind"] == "notification_message" else None,
+                )
+        for notice in notices:
+            if source.RECALL.search(notice.body):
+                resolved = binding(notice, policy)
+                if resolved:
+                    self.recalled.add(resolved[0])
+
+    def add(self, at, sid, name, text, actor, deleted, recall, self_sent, group, banner):
+        session = canonical(sid, self.aliases)
+        if group and session:
+            self.groups.add(session)
+        item = Existing(
+            at,
+            source.normalized(text or ""),
+            bool(deleted),
+            bool(recall),
+            self_sent or actor == "self",
+            actor or "",
+            banner,
+        )
+        if session:
+            self.items[session].append(item)
+        if name:
+            self.items[source.key(name)].append(item)
+
+    def separate_delivery(self, notice, item):
+        # A live 10-minute fingerprint may cover two identical OS deliveries.
+        # Use a different one only if the earlier receipt is accounted for exactly.
+        if item.banner not in self.current or item.banner in self.removed:
+            return False
+        near = [
+            other for other in self.deliveries[notice.title, notice.body] if abs(other.time - item.at) <= 3000
+        ]
+        return (
+            len(near) == 1
+            and near[0].native != notice.native
+            and abs(notice.time - near[0].time) > 6000
+            and native_id(near[0]) not in self.removed
+        )
+
+    def classify(self, db, notice, policy):
+        if notice.skip:
+            return notice.skip, None
+        sender, text = source.split(notice.body)
+        reason = source.blocked(notice, text)
+        if reason:
+            return reason, None
+        target = binding(notice, policy)
+        if target is None or any(a <= notice.time < b for a, b in policy["windows"]):
+            return "excluded", None
+        sid, name = target
+        label = source.key(notice.title)
+        if self.identities.get(label) and self.identities[label] != {sid}:
+            return "ambiguous", None
+        if sid in self.recalled or source.RECALL.search(notice.body):
+            return "withdrawn", None
+        if native_id(notice) in self.removed or replay_guards.deleted_native(
+            db, "wechat", CONNECTOR, native_id(notice)
+        ):
+            return "withdrawn", None
+        if native_id(notice) in self.native:
+            return ("recorded" if native_id(notice) in self.current else "archive_only"), None
+        # Never remove a colon prefix from an unconfirmed, potentially direct message.
+        group = sid in self.groups or bool(re.search(r"[（(]\d+[）)]$", notice.title))
+        actor = sender if sender and group else ("peer" if group else source.display(notice.title))
+        body = text if group else source.PREFIXES.sub("", notice.body).strip()
+        tokens = {source.normalized(t) for t in (text, notice.body, body)}
+        matches = []
+        accounted = set()
+        entries = self.items.get(sid, []) + self.items.get(label, [])
+        # A known outgoing message belongs to the owner, not to the notification's sender.
+        outgoing_deletes = {x.at for x in entries if x.deleted and x.self_sent}
+        sessions = {sid, source.sid(notice.title)}
+        sessions.update(k for k in self.aliases if canonical(k, self.aliases) == sid)
+        for session in sessions:
+            if any(
+                abs(t - notice.time) <= 3000 and t not in outgoing_deletes
+                for t, _ in replay_guards.gaps(db, session)
+            ):
+                return "withdrawn", None
+        for item in entries:
+            delta = abs(item.at - notice.time)
+            if delta > HOUR or item.self_sent:
+                continue
+            if item.recall or (item.deleted and delta <= 3000):
+                return "withdrawn", None
+            if (
+                group
+                and sender
+                and not item.deleted
+                and item.actor not in {"", "peer", "unknown", name}
+                and source.key(item.actor) != source.key(sender)
+            ):
+                continue
+            if item.text in tokens or any(
+                t.endswith(("…", "..."))
+                and len(t.rstrip("….")) >= 12
+                and item.text.startswith(t.rstrip("…."))
+                for t in tokens
+            ):
+                if item.deleted:
+                    return "withdrawn", None
+                if (
+                    delta > 3000
+                    and item.text in tokens
+                    and item.banner
+                    and self.separate_delivery(notice, item)
+                ):
+                    accounted.add(item.banner)
+                    continue
+                matches.append(delta)
+        if matches:
+            return ("recorded" if min(matches) <= 3000 else "possible_duplicate"), None
+        # Cover a deleted live banner even when the old body is no longer indexed.
+        for s in sessions:
+            for bucket in range((notice.time - 3000) // 600000, (notice.time + 3000) // 600000 + 1):
+                for author in {sender or actor, actor, source.display(notice.title), name, "peer"}:
+                    for content in tokens:
+                        token = fingerprint(f"wx_notif|{s}|{bucket}|{author}|{content}")
+                        key = f"wechat:{s}:notif:{token}"
+                        if (key in self.native and key not in accounted) or replay_guards.deleted_native(
+                            db, "wechat", CONNECTOR, key
+                        ):
+                            return "prior_banner", None
+        return "eligible", event(notice, sid, name, actor, group, body)
+
+
+def event(row, sid, name, actor, group, text):
+    stamp = day(row.time)
+    return {
+        "source": "wechat",
+        "kind": "notification_message",
+        "actor": actor,
+        "t_start": row.time,
+        "t_end": row.time,
+        "episode_id": "ep_chat_" + fingerprint(f"wechat:{sid}:{stamp}", 14),
+        "content": {"title": name + " · " + actor, "text": text},
+        "context": {
+            "session_id": sid,
+            "session_name": name,
+            "thread_id": f"wx_thr_{sid}_{stamp}",
+            "platform": "wechat",
+            "capture_mode": MODE,
+            "is_group": group,
+            "recalled": False,
+            "message_state": "active",
+            "evidence_type": "os_notification",
+            "time_basis": "system_delivery",
+        },
+        "provenance": {"connector": CONNECTOR, "source_id": native_id(row)},
+        "privacy": {
+            "tier": "local_only",
+            "device_bound": True,
+            "locked": True,
+            "pii_tags": ["unlisted_im_chat"],
+        },
+    }
+
+
+def compare(root, db, settings, notices, counts):
+    history = History(root, db, notices, settings)
+    summary = counts.copy()
+    events = []
+    for row in notices:
+        reason, candidate = history.classify(db, row, settings)
+        summary[reason] += 1
+        if candidate:
+            events.append(candidate)
+    summary.setdefault("eligible", 0)
+    return dict(summary), events

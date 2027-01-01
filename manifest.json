@@ -2,7 +2,7 @@
   "schema_version": 2,
   "id": "rawmemory-connector-wechat",
   "name": "微信连接器 (社区插件)",
-  "version": "0.4.8",
+  "version": "0.4.9",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connector-wechat",
@@ -44,7 +44,7 @@
       "type": "boolean",
       "group": "聊天与通知实时捕获",
       "label": "屏幕实时识别（Apple Vision OCR）",
-      "description": "微信处于前台时每 3 秒纯内存识别可见气泡，零截图落盘",
+      "description": "切入微信时尝试读取可见气泡，约 0.6 秒后复查一次，之后每 3 秒检查。截图只在内存中处理。",
       "default": true
     },
     {
@@ -173,6 +173,8 @@
       "command": [
         "python3",
         "scripts/sync_inbox.py",
+        "--data-dir",
+        "{data_dir}",
         "--endpoint",
         "{workbench_url}"
       ]

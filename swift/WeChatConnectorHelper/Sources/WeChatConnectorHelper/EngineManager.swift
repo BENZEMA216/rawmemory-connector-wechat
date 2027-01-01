@@ -16,6 +16,7 @@ struct ChatAmbientPolicy: Equatable {
     var captureMiniProgramEnabled: Bool = false
     var ambientWatchTitles: Set<String> = []
     var ambientExcludeTitles: Set<String> = []
+    var workbenchExclusions: Set<String> = []
     var rawWatchTitles: [String] = []
     var rawExcludeTitles: [String] = []
     var selfNames: [String] = []
@@ -35,7 +36,7 @@ struct ChatAmbientPolicy: Equatable {
         "朋友权限", "发现", "文件", "图片", "视频", "链接", "音乐", "新建群聊", "选择联系人",
         "moments", "channels", "mini program", "settings", "preferences", "favorites",
     ]
-    private static let iconArtifactGlyphs = CharacterSet(charactersIn: "□▢◯⊕⊗✕×≡⋮⋯▸▾◂▴⊞⊡🔔🔕📌···…")
+    private static let iconArtifactGlyphs = Set("□▢◯⊕⊗✕×≡⋮⋯▸▾◂▴⊞⊡🔔🔕📌·…".unicodeScalars)
     private static let singleBoxGlyphs: Set<Character> = ["回", "口", "囗", "十", "一", "二", "三", "丨", "日", "目", "田"]
 
     static func displayTitle(_ raw: String) -> String {
@@ -83,9 +84,15 @@ struct ChatAmbientPolicy: Equatable {
         let alphaNumOrCJK = norm.unicodeScalars.filter {
             CharacterSet.alphanumerics.contains($0) || ($0.value >= 0x4E00 && $0.value <= 0x9FFF)
         }
-        if alphaNumOrCJK.isEmpty { return false }
+        if alphaNumOrCJK.isEmpty {
+            return !fromOCR && norm.count == 1 && norm.unicodeScalars.contains {
+                $0.value >= 0x1F000 && $0.properties.isEmoji
+            }
+        }
         if norm.count == 1 {
             guard let ch = norm.first else { return false }
+            // A native banner can name a one-letter contact. OCR has no such guarantee.
+            if !fromOCR, ch.isASCII, ch.isLetter { return true }
             let isCJK = ch.unicodeScalars.allSatisfy { $0.value >= 0x4E00 && $0.value <= 0x9FFF }
             return isCJK && !singleBoxGlyphs.contains(ch)
         }
@@ -115,6 +122,8 @@ struct ChatAmbientPolicy: Equatable {
         let target = sessionAliases[defaultSID] ?? sessionAliases[key] ?? sessionAliases[norm]
         // Only an explicit user link may connect an ambient header with an imported identity.
         let sid = target.map { sessionAliases[$0] ?? $0 } ?? defaultSID
+        guard !isTitleExcluded(sid), !isTitleExcluded(defaultSID),
+              target.map({ !isTitleExcluded($0) }) ?? true else { return nil }
         guard identities.isEmpty || identities.contains(sid) else { return nil }
         // Keep the original policy key for per-name privacy overrides even if an old cached label is dirty.
         let name = sessionDisplayNames[sid] ?? knownSessions.first(where: { $0.sid == sid })?.name ?? norm
@@ -155,7 +164,8 @@ struct ChatAmbientPolicy: Equatable {
 
     func isTitleExcluded(_ title: String) -> Bool {
         let key = Self.canonicalSessionKey(for: title)
-        return ambientExcludeTitles.contains(key)
+        return workbenchExclusions.contains(key)
+            || ambientExcludeTitles.contains(key)
             || ambientExcludeTitles.contains(Self.normalizeTitle(title).lowercased())
             || ambientExcludeTitles.contains(title.lowercased())
     }
@@ -286,6 +296,7 @@ struct ChatAmbientPolicy: Equatable {
         }
         let boolKeys = [
             "ambient_ocr_enabled", "ambient_notif_enabled", "ocr_capture_all_local_only",
+            "ocr_capture_all", "notif_capture_all",
             "notif_capture_all_local_only", "enable_clipboard_bridge", "capture_moments_enabled",
             "capture_articles_enabled", "capture_favorites_enabled", "capture_channels_enabled",
             "capture_miniprogram_enabled", "articles_default_shareable",
@@ -295,7 +306,8 @@ struct ChatAmbientPolicy: Equatable {
                 return nil
             }
         }
-        let listKeys = ["allow_sessions", "ambient_watch_titles", "ambient_exclude_titles", "self_names", "watch_dirs"]
+        let listKeys = ["allow_sessions", "ambient_watch_titles", "ambient_exclude_titles", "self_names",
+                        "watch_dirs", "exclude_sessions"]
         for key in listKeys where decoded[key] != nil {
             guard decoded[key] is [String] else { return nil }
         }
@@ -312,9 +324,9 @@ struct ChatAmbientPolicy: Equatable {
         }
         var p = ChatAmbientPolicy()
         p.ambientOcrEnabled = (decoded["ambient_ocr_enabled"] as? Bool) ?? true
-        p.ocrCaptureAllLocalOnly = (decoded["ocr_capture_all_local_only"] as? Bool) ?? false
+        p.ocrCaptureAllLocalOnly = (decoded["ocr_capture_all_local_only"] ?? decoded["ocr_capture_all"]) as? Bool ?? false
         p.ambientNotifEnabled = (decoded["ambient_notif_enabled"] as? Bool) ?? true
-        p.notifCaptureAllLocalOnly = (decoded["notif_capture_all_local_only"] as? Bool) ?? false
+        p.notifCaptureAllLocalOnly = (decoded["notif_capture_all_local_only"] ?? decoded["notif_capture_all"]) as? Bool ?? false
         p.captureMomentsEnabled = (decoded["capture_moments_enabled"] as? Bool) ?? true
         p.captureArticlesEnabled = (decoded["capture_articles_enabled"] as? Bool) ?? true
         p.articlesDefaultShareable = (decoded["articles_default_shareable"] as? Bool) ?? false
@@ -334,6 +346,9 @@ struct ChatAmbientPolicy: Equatable {
             p.ambientExcludeTitles = Set(arr.map { canonicalSessionKey(for: $0) }.filter { !$0.isEmpty })
         }
         if let arr = decoded["self_names"] as? [String] { p.selfNames = arr }
+        if let arr = decoded["exclude_sessions"] as? [String] {
+            p.workbenchExclusions = Set(arr.map { canonicalSessionKey(for: $0) }.filter { !$0.isEmpty })
+        }
         if let arr = decoded["watch_dirs"] as? [String] { p.watchDirs = arr }
         if let dict = decoded["project_map"] as? [String: String] { p.projectMap = dict }
         if let dict = decoded["session_tiers"] as? [String: String] { p.sessionTiers = dict }
@@ -396,8 +411,17 @@ struct ChatAmbientPolicy: Equatable {
             return failClosed()
         case .regularFile(let canonicalURL):
             guard let data = readRegularFileSafely(at: canonicalURL),
-                  let policy = parseValidatedPolicy(from: data)
+                  var policy = parseValidatedPolicy(from: data)
             else { return failClosed() }
+            // Workbench keeps updating the shared exclusion list after the plugin config migrates.
+            switch inspectRelativeFile(in: dataDir, components: legacyConfigComponents) {
+            case .missing: break
+            case .unsafe: return failClosed()
+            case .regularFile(let current):
+                guard let bytes = readRegularFileSafely(at: current),
+                      let live = parseValidatedPolicy(from: bytes) else { return failClosed() }
+                policy.workbenchExclusions = live.workbenchExclusions
+            }
             return policy
         case .missing:
             break
@@ -536,7 +560,8 @@ final class EngineManager: @unchecked Sendable {
         guard LocalHub.endpoint(baseURL.absoluteString) != nil, !CaptureBoundary.paused(in: dataDir) else { return }
         // Prefer fast 5ms endpoint on Core v0.4.1+; fall back to /api/channels/status on older servers
         let candidates = [
-            baseURL.appendingPathComponent("api/channels/chat/sessions/known"),
+            baseURL.appendingPathComponent("api/channels/chat/sessions/known")
+                .appending(queryItems: [URLQueryItem(name: "source", value: "wechat")]),
             baseURL.appendingPathComponent("api/channels/status"),
         ]
         for url in candidates {
@@ -550,7 +575,8 @@ final class EngineManager: @unchecked Sendable {
                     ($0["message_count"] as? Int ?? 0) > ($1["message_count"] as? Int ?? 0)
                 }
                 let mapped: [(sid: String, name: String)] = sorted.compactMap { s in
-                    guard let sid = s["session_id"] as? String, !sid.isEmpty,
+                    guard (s["source"] == nil || s["source"] as? String == "wechat"),
+                          let sid = s["session_id"] as? String, !sid.isEmpty,
                           let name = s["session_name"] as? String, !name.isEmpty
                     else { return nil }
                     return (sid: sid, name: name)
@@ -576,7 +602,9 @@ final class EngineManager: @unchecked Sendable {
               !CaptureBoundary.paused(in: dataDir), permitted() else { return nil }
         let events = candidates.filter { event in
             guard let message = MessageSignature(event) else { return true }
-            return !shouldSkipAsDuplicate(sid: message.key, text: message.text, incomingKind: message.kind)
+            let duplicate = shouldSkipAsDuplicate(sid: message.key, text: message.text, incomingKind: message.kind)
+            if duplicate { health?.recordDuplicate(message.kind == "visible_message" ? .ocr : .notification) }
+            return !duplicate
         }
         guard !events.isEmpty else { return 0 }
         let url = baseURL.appendingPathComponent("api/v2/events/batch")

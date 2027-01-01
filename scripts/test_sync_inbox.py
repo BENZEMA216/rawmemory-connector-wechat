@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import codecs
+import http.server
+import inspect
 import json
+import os
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -18,6 +22,7 @@ from sync_inbox import (
     decode_export,
     default_plugin_config,
     fail_closed_plugin_config,
+    inspect_inbox_sync_scope,
     load_plugin_config,
     normalize_export_message,
     parse_message_metadata,
@@ -479,7 +484,7 @@ class ConfigMigrationTests(unittest.TestCase):
     def test_manifest_conforms_strictly_to_plugin_configs_rule_without_legacy_exception(self):
         manifest_path = Path(__file__).resolve().parent.parent / "manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.4.8")
+        self.assertEqual(manifest["version"], "0.4.9")
         cfg = manifest["config_file"]
         self.assertEqual(cfg, CANONICAL_CONFIG_RELPATH)
         self.assertEqual(cfg, f"plugin_configs/{manifest['id']}.json")
@@ -494,3 +499,343 @@ class ConfigMigrationTests(unittest.TestCase):
         self.assertGreaterEqual(len(parts), 2)
         self.assertEqual(parts[0], "plugin_configs")
         self.assertNotEqual(cfg, LEGACY_CONFIG_RELPATH)
+
+
+class _LoopbackWorkbenchStub:
+    """Ephemeral stdlib 127.0.0.1 HTTP server recording /api/channels/sync requests."""
+
+    def __init__(self, report: dict | None = None, *, status_code: int = 200) -> None:
+        self.report = report or {
+            "collector": "chat",
+            "status": "ok",
+            "created": 3,
+            "updated": 0,
+            "existing": 1,
+            "events_emitted": 4,
+            "skipped_errors": 0,
+            "deleted_skipped": 0,
+        }
+        self.status_code = status_code
+        self.requests: list[tuple[str, dict]] = []
+        self._server: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.url = ""
+
+    def __enter__(self):
+        parent = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                parent.requests.append((self.path, json.loads(raw.decode("utf-8"))))
+                body = json.dumps({"report": parent.report}).encode("utf-8")
+                self.send_response(parent.status_code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = self._server.server_address[1]
+        self.url = f"http://127.0.0.1:{port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+
+
+class ArchiveSyncPreflightAndLoopbackTests(unittest.TestCase):
+    def _run_cli(
+        self,
+        endpoint: str,
+        *,
+        data_dir: Path | str | None = None,
+        fake_home: Path | None = None,
+        use_env_data_dir: bool = False,
+    ) -> tuple[int, dict, str, str]:
+        script = str(Path(__file__).with_name("sync_inbox.py"))
+        cmd = [sys.executable, "-IB", script, "--endpoint", endpoint]
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "LANG": "C.UTF-8",
+            "PYTHONNOUSERSITE": "1",
+        }
+        if fake_home is not None:
+            env["HOME"] = str(fake_home)
+        if data_dir is not None:
+            if use_env_data_dir:
+                env["RAW_MEMORY_DATA_DIR"] = str(data_dir)
+            else:
+                cmd.extend(["--data-dir", str(data_dir)])
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10, check=False)
+        parsed = json.loads(proc.stdout.strip()) if proc.stdout.strip() else {}
+        return proc.returncode, parsed, proc.stdout, proc.stderr
+
+    def test_load_plugin_config_default_flags_unchanged(self):
+        sig = inspect.signature(load_plugin_config)
+        self.assertIn("migrate", sig.parameters)
+        self.assertIs(sig.parameters["migrate"].default, True)
+        self.assertEqual(sig.parameters["migrate"].kind, inspect.Parameter.KEYWORD_ONLY)
+
+    def test_sync_omits_since_days_and_fresh_install_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp, _LoopbackWorkbenchStub() as wb:
+            root = Path(tmp) / "hub"
+            root.mkdir()
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir()
+            rc, out, _raw_out, err = self._run_cli(wb.url, data_dir=root, fake_home=fake_home)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(err, "")
+            self.assertEqual(out, {"status": "ok", "ingest": {"created": 3, "updated": 0, "existing": 1}})
+            self.assertEqual(wb.requests, [("/api/channels/sync", {"collector": "chat"})])
+            self.assertNotIn("since_days", wb.requests[0][1])
+            self.assertFalse((root / LEGACY_CONFIG_RELPATH).exists())
+
+    def test_legacy_migration_and_aligned_config_sync_without_mutating_legacy(self):
+        with tempfile.TemporaryDirectory() as tmp, _LoopbackWorkbenchStub() as wb:
+            root = Path(tmp) / "hub"
+            fake_home = Path(tmp) / "home"
+            watch_dir = fake_home / "SynExports"
+            watch_dir.mkdir(parents=True)
+            legacy = root / LEGACY_CONFIG_RELPATH
+            legacy.parent.mkdir(parents=True)
+            legacy_payload = json.dumps(
+                {
+                    "watch_dirs": ["~/SynExports"],
+                    "self_names": ["SynOwnerAlpha"],
+                    "exclude_sessions": ["syn_private_room"],
+                    "ocr_capture_all": False,
+                },
+                ensure_ascii=False,
+            )
+            legacy.write_text(legacy_payload, encoding="utf-8")
+
+            rc, out, _raw_out, err = self._run_cli(wb.url, data_dir=root, fake_home=fake_home)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out["status"], "ok")
+            self.assertEqual(wb.requests, [("/api/channels/sync", {"collector": "chat"})])
+            self.assertTrue((root / CANONICAL_CONFIG_RELPATH).is_file())
+            self.assertEqual(legacy.read_text(encoding="utf-8"), legacy_payload)
+
+            # Stricter Workbench exclusion added to legacy + unrelated canonical toggle still align cleanly.
+            canonical = root / CANONICAL_CONFIG_RELPATH
+            canonical_data = json.loads(canonical.read_text(encoding="utf-8"))
+            canonical_data["ambient_ocr_enabled"] = False
+            canonical_data["watch_dirs"] = [str(watch_dir) + "/"]
+            canonical_data["self_names"] = ["synowneralpha"]
+            canonical.write_text(json.dumps(canonical_data), encoding="utf-8")
+            legacy_updated = json.loads(legacy_payload)
+            legacy_updated["exclude_sessions"] = ["syn_private_room", "syn_extra_wb_excluded"]
+            legacy.write_text(json.dumps(legacy_updated), encoding="utf-8")
+
+            rc2, out2, _raw_out2, err2 = self._run_cli(wb.url, data_dir=root, fake_home=fake_home)
+            self.assertEqual(rc2, 0, err2)
+            self.assertEqual(out2["status"], "ok")
+            self.assertEqual(len(wb.requests), 2)
+
+    def test_drift_fails_clearly_before_posting_sync_and_never_writes_legacy(self):
+        cases = [
+            (
+                "watch_dirs_changed",
+                {"watch_dirs": ["{new_dir}"], "self_names": ["SynMe"]},
+                {"watch_dirs": ["{old_dir}"], "self_names": ["SynMe"]},
+            ),
+            (
+                "watch_dirs_removed_in_canonical",
+                {"watch_dirs": []},
+                {"watch_dirs": ["{old_dir}"]},
+            ),
+            (
+                "watch_dirs_canonical_only_no_legacy",
+                {"watch_dirs": ["{new_dir}"]},
+                None,
+            ),
+            (
+                "self_names_changed",
+                {"watch_dirs": ["{old_dir}"], "self_names": ["SynCanonOwner"]},
+                {"watch_dirs": ["{old_dir}"], "self_names": ["SynLegacyOwner"]},
+            ),
+            (
+                "self_names_canonical_only_no_legacy",
+                {"self_names": ["SynCanonOwner"]},
+                None,
+            ),
+            (
+                "canonical_exclusion_missing_in_legacy",
+                {"watch_dirs": ["{old_dir}"], "exclude_sessions": ["syn_secret_room"]},
+                {"watch_dirs": ["{old_dir}"], "exclude_sessions": []},
+            ),
+            (
+                "canonical_session_tier_stricter_than_legacy",
+                {"watch_dirs": ["{old_dir}"], "session_tiers": {"syn_secret_room": "local_only"}},
+                {"watch_dirs": ["{old_dir}"], "session_tiers": {}},
+            ),
+            (
+                "canonical_default_tier_stricter_than_legacy",
+                {"default_allowed_tier": "local_only"},
+                {"default_allowed_tier": "shareable"},
+            ),
+        ]
+        for label, canon_tpl, legacy_tpl in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp, _LoopbackWorkbenchStub() as wb:
+                root = Path(tmp) / "hub"
+                fake_home = Path(tmp) / "home"
+                old_dir = Path(tmp) / "private-old-marker"
+                new_dir = Path(tmp) / "private-new-marker"
+                for d in (root, fake_home, old_dir, new_dir):
+                    d.mkdir(parents=True)
+
+                def _sub(obj: dict, old_dir=old_dir, new_dir=new_dir) -> dict:
+                    raw = json.dumps(obj).replace("{old_dir}", str(old_dir)).replace("{new_dir}", str(new_dir))
+                    return json.loads(raw)
+
+                canonical = root / CANONICAL_CONFIG_RELPATH
+                canonical.parent.mkdir(parents=True)
+                canonical.write_text(json.dumps(_sub(canon_tpl)), encoding="utf-8")
+
+                legacy = root / LEGACY_CONFIG_RELPATH
+                legacy_before = None
+                if legacy_tpl is not None:
+                    legacy.parent.mkdir(parents=True)
+                    legacy_before = json.dumps(_sub(legacy_tpl))
+                    legacy.write_text(legacy_before, encoding="utf-8")
+
+                rc, out, raw_out, err = self._run_cli(wb.url, data_dir=root, fake_home=fake_home)
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(err, "")
+                self.assertEqual(out["status"], "error")
+                self.assertTrue(out.get("notes"))
+                # Must fail BEFORE posting sync to old directories.
+                self.assertEqual(wb.requests, [])
+                # Must never create or modify legacy chat_allowlist.json.
+                if legacy_before is None:
+                    self.assertFalse(legacy.exists())
+                else:
+                    self.assertEqual(legacy.read_text(encoding="utf-8"), legacy_before)
+                # Must never leak paths, aliases, or private markers.
+                for sensitive in ("private-old-marker", "private-new-marker", "SynCanonOwner", "syn_secret_room"):
+                    self.assertNotIn(sensitive, raw_out + err)
+
+    def test_invalid_configs_fail_closed_before_posting_sync(self):
+        with tempfile.TemporaryDirectory() as tmp, _LoopbackWorkbenchStub() as wb:
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir()
+
+            # 1. Corrupt canonical with valid legacy
+            r1 = Path(tmp) / "r1"
+            (r1 / "plugin_configs").mkdir(parents=True)
+            (r1 / CANONICAL_CONFIG_RELPATH).write_text('{"watch_dirs": "bad-private-marker"}', encoding="utf-8")
+            (r1 / "inbox" / "chat").mkdir(parents=True)
+            (r1 / LEGACY_CONFIG_RELPATH).write_text('{"watch_dirs": []}', encoding="utf-8")
+            rc1, out1, raw1, err1 = self._run_cli(wb.url, data_dir=r1, fake_home=fake_home)
+            self.assertEqual((rc1, out1["status"], wb.requests), (0, "error", []))
+            self.assertNotIn("bad-private-marker", raw1 + err1)
+
+            # 2. Corrupt legacy with valid canonical
+            r2 = Path(tmp) / "r2"
+            (r2 / "plugin_configs").mkdir(parents=True)
+            (r2 / CANONICAL_CONFIG_RELPATH).write_text('{"watch_dirs": []}', encoding="utf-8")
+            (r2 / "inbox" / "chat").mkdir(parents=True)
+            (r2 / LEGACY_CONFIG_RELPATH).write_text('{"exclude_sessions": "not-a-list"}', encoding="utf-8")
+            rc2, out2, _raw2, _err2 = self._run_cli(wb.url, data_dir=r2, fake_home=fake_home)
+            self.assertEqual((rc2, out2["status"], wb.requests), (0, "error", []))
+
+            # 3. Missing data_dir passed via --data-dir
+            missing_root = Path(tmp) / "does-not-exist-marker"
+            rc3, out3, raw3, err3 = self._run_cli(wb.url, data_dir=missing_root, fake_home=fake_home)
+            self.assertEqual((rc3, out3["status"], wb.requests), (0, "error", []))
+            self.assertNotIn("does-not-exist-marker", raw3 + err3)
+
+            # 4. Symlinked data_dir
+            real_root = Path(tmp) / "real_root"
+            real_root.mkdir()
+            link_root = Path(tmp) / "link_root"
+            link_root.symlink_to(real_root)
+            rc4, out4, _raw4, _err4 = self._run_cli(wb.url, data_dir=link_root, fake_home=fake_home)
+            self.assertEqual((rc4, out4["status"], wb.requests), (0, "error", []))
+
+            # 5. Symlinked inbox/chat directory
+            r5 = Path(tmp) / "r5"
+            (r5 / "inbox").mkdir(parents=True)
+            outside = Path(tmp) / "outside_inbox"
+            outside.mkdir()
+            (r5 / "inbox" / "chat").symlink_to(outside)
+            rc5, out5, _raw5, _err5 = self._run_cli(wb.url, data_dir=r5, fake_home=fake_home)
+            self.assertEqual((rc5, out5["status"], wb.requests), (0, "error", []))
+
+    def test_missing_or_unsafe_watch_dir_reports_degraded_without_disabling_accessible_inbox(self):
+        with tempfile.TemporaryDirectory() as tmp, _LoopbackWorkbenchStub() as wb:
+            root = Path(tmp) / "hub"
+            fake_home = Path(tmp) / "home"
+            ok_dir = Path(tmp) / "accessible_dir"
+            missing_dir = Path(tmp) / "missing-secret-dir-name"
+            symlink_target = Path(tmp) / "symlink_target"
+            symlink_dir = Path(tmp) / "symlink-secret-dir-name"
+            regular_file = Path(tmp) / "file-not-dir-name"
+            for d in (root, fake_home, ok_dir, symlink_target):
+                d.mkdir(parents=True)
+            symlink_dir.symlink_to(symlink_target)
+            regular_file.write_text("not-a-dir", encoding="utf-8")
+
+            # Duplicate missing paths collapse to 1; symlink + regular file + relative path add 3 -> total 4.
+            cfg = {
+                "watch_dirs": [
+                    str(ok_dir),
+                    str(missing_dir),
+                    str(missing_dir) + "/",
+                    str(symlink_dir),
+                    str(regular_file),
+                    "relative_watch_dir",
+                ]
+            }
+            for rel in (CANONICAL_CONFIG_RELPATH, LEGACY_CONFIG_RELPATH):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps(cfg), encoding="utf-8")
+
+            scope = inspect_inbox_sync_scope(root, migrate=False)
+            self.assertEqual(scope, {"ok": True, "reason": "ok", "unavailable_watch_dirs": 4})
+
+            rc, out, raw_out, err = self._run_cli(wb.url, data_dir=root, fake_home=fake_home, use_env_data_dir=True)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(err, "")
+            # Still posted sync so accessible inbox and accessible sibling directory were NOT disabled.
+            self.assertEqual(wb.requests, [("/api/channels/sync", {"collector": "chat"})])
+            self.assertEqual(out["status"], "degraded")
+            self.assertEqual(out["ingest"], {"created": 3, "updated": 0, "existing": 1})
+            self.assertIn("4", out["notes"][0])
+            for secret in ("missing-secret-dir-name", "symlink-secret-dir-name", "file-not-dir-name", "relative_watch_dir"):
+                self.assertNotIn(secret, raw_out + err)
+
+    def test_summary_missing_watch_dir_preserves_error_and_degrades_ok_or_unconfigured(self):
+        ok_report = {
+            "collector": "chat",
+            "status": "ok",
+            "created": 2,
+            "updated": 0,
+            "existing": 1,
+            "events_emitted": 3,
+        }
+        degraded = summary({"report": ok_report}, unavailable_watch_dirs=1)
+        self.assertEqual(degraded["status"], "degraded")
+        self.assertEqual(degraded["ingest"], {"created": 2, "updated": 0, "existing": 1})
+        self.assertEqual(len(degraded["notes"]), 1)
+
+        unconf = summary({"report": {**ok_report, "status": "unconfigured"}}, unavailable_watch_dirs=2)
+        self.assertEqual(unconf["status"], "degraded")
+        self.assertEqual(len(unconf["notes"]), 1)
+        self.assertIn("2", unconf["notes"][0])
+
+        errored = summary({"report": {**ok_report, "status": "error"}}, unavailable_watch_dirs=1)
+        self.assertEqual(errored["status"], "error")
+        self.assertEqual(len(errored["notes"]), 2)

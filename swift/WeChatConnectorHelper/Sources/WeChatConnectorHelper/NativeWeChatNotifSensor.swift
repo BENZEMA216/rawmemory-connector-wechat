@@ -76,8 +76,10 @@ final class NativeWeChatNotifSensor {
 
     private static let uiNoise: Set<String> = ["现在", "now", "回复", "Reply", "关闭", "Close", "选项", "Options"]
     private static let maskedBodies: Set<String> = [
-        "你收到了一条消息", "您收到了一条新消息", "You have received a new message",
-        "[图片]", "[动画表情]", "[语音]", "[视频]",
+        "你收到了一条消息", "您收到了一条新消息", "你收到了一条新消息", "收到一条新消息", "你有一条新消息",
+        "you have received a new message", "new message",
+        "[图片]", "[动画表情]", "[语音]", "[视频]", "[表情]", "[文件]", "[视频通话]", "[语音通话]",
+        "[photo]", "[image]", "[sticker]", "[voice]", "[video]", "[file]",
     ]
 
     init(
@@ -273,7 +275,7 @@ final class NativeWeChatNotifSensor {
 
     private static func isMessageBody(_ text: String) -> Bool {
         let marker = WeChatText.uiMarker(text)
-        return !marker.isEmpty && !marker.hasPrefix("[草稿]") && !maskedBodies.contains(marker)
+        return !marker.isEmpty && !marker.hasPrefix("[草稿]") && !maskedBodies.contains(marker.lowercased())
     }
 
     func bannerEvent(lines rawLines: [String], policy: ChatAmbientPolicy) -> [String: Any]? {
@@ -303,11 +305,11 @@ final class NativeWeChatNotifSensor {
         let subtitle = parts.count >= 3 ? WeChatText.sanitize(parts[1], as: .title) : ""
         let rawBody = WeChatText.sanitize(parts.count >= 3 ? parts[2...].joined(separator: "\n") : parts[1], as: .body)
         let cleanBody = rawBody.replacingOccurrences(
-            of: #"^\[(?:\d+条|有人@我)\]\s*"#,
+            of: #"^(?:\[(?:\d+条|有人@我)\]\s*)+"#,
             with: "",
             options: .regularExpression
         ).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard Self.isMessageBody(cleanBody) else { return nil }
+        guard Self.isMessageBody(cleanBody), !WeChatText.containsAccessCode(cleanBody) else { return nil }
 
         let normName = ChatAmbientPolicy.normalizeTitle(rawTitle)
         guard let resolved = policy.resolveSession(for: rawTitle, knownSessions: engine.snapshotKnownSessions(), fromOCR: false),
@@ -322,6 +324,8 @@ final class NativeWeChatNotifSensor {
             isGroup = true
             actor = subtitle
         } else if let colonIdx = cleanBody.firstIndex(where: { $0 == ":" || $0 == "：" }),
+                  cleanBody.range(of: #"^(?:[「『“"'>【({\[]|回复|回覆|(?i:reply(?:ing)?\s+to\b))"#,
+                                  options: .regularExpression) == nil,
                   !OCRQuality.looksLikeCode(cleanBody) {
             let candSender = WeChatText.singleLine(String(cleanBody[..<colonIdx]))
             let candBody = String(cleanBody[cleanBody.index(after: colonIdx)...]).trimmingCharacters(in: .whitespaces)

@@ -33,6 +33,17 @@ enum WeChatText {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Drop actual short login codes without suppressing normal discussion of sign-in.
+    static func containsAccessCode(_ raw: String) -> Bool {
+        guard raw.unicodeScalars.contains(where: CharacterSet.decimalDigits.contains) else { return false }
+        let text = uiMarker(raw).precomposedStringWithCompatibilityMapping.lowercased()
+        let label = #"(?:验证码|校验码|动态(?:口令|密码|码)|一次性密码|登录码|安全码|\botp\b|passcode|verification code|login code|one[- ]time (?:password|code))"#
+        let digits = #"(?<!\d)\d(?:[ \-]?\d){3,7}(?!\d)"#
+        let link = #"[^\d\n]{0,18}"#
+        return text.range(of: label + link + digits + "|" + digits + link + label,
+                          options: .regularExpression) != nil
+    }
+
     static func sanitize(_ raw: String, as field: Field) -> String {
         var text = ""
         var keepMarks = false

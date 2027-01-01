@@ -94,18 +94,24 @@ def fail_closed_plugin_config() -> dict:
     return cfg
 
 
+_TIER_STRICTNESS = {"shareable": 0, "redacted": 1, "local_only": 2}
+_OPTIONAL_HUB_BOOL_KEYS = ("ocr_capture_all", "notif_capture_all")
+
+
 def validate_plugin_config(data: object) -> bool:
     """Strictly validate plugin config JSON object; reject non-list allowlists and bad types."""
     if not isinstance(data, dict):
+        return False
+    if data.get("config_error"):
         return False
     if "default_allowed_tier" in data:
         tier = data["default_allowed_tier"]
         if not isinstance(tier, str) or tier not in _VALID_TIERS:
             return False
-    for key in _BOOL_CONFIG_KEYS:
+    for key in (*_BOOL_CONFIG_KEYS, *_OPTIONAL_HUB_BOOL_KEYS):
         if key in data and type(data[key]) is not bool:
             return False
-    for key in _LIST_CONFIG_KEYS:
+    for key in (*_LIST_CONFIG_KEYS, "exclude_sessions"):
         if key in data:
             val = data[key]
             if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
@@ -178,6 +184,11 @@ def _normalize_plugin_config(data: dict) -> dict:
     for key in _BOOL_CONFIG_KEYS:
         if key in cfg and key in data:
             cfg[key] = data[key]
+    # Workbench's earlier spelling. A deliberate current-mode False takes precedence.
+    for alias in _OPTIONAL_HUB_BOOL_KEYS:
+        canonical = alias + "_local_only"
+        if alias in data and canonical not in data:
+            cfg[canonical] = data[alias]
     for key in _LIST_CONFIG_KEYS:
         if key in data:
             cfg[key] = [item.strip() for item in data[key] if item.strip()]
@@ -187,14 +198,34 @@ def _normalize_plugin_config(data: dict) -> dict:
     return cfg
 
 
-def _parse_validated_config(raw_bytes: bytes) -> dict | None:
+def _decode_validated_config_raw(raw_bytes: bytes) -> dict | None:
     try:
         decoded = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
     except (UnicodeDecodeError, ValueError):
         return None
     if not validate_plugin_config(decoded):
         return None
-    return _normalize_plugin_config(decoded)
+    return decoded
+
+
+def _parse_validated_config(raw_bytes: bytes) -> dict | None:
+    decoded = _decode_validated_config_raw(raw_bytes)
+    return _normalize_plugin_config(decoded) if decoded is not None else None
+
+
+def _load_raw_config_file(root: Path, parts: tuple[str, ...]) -> tuple[str, dict | None, bytes | None]:
+    status, path = _inspect_relative_file(root, parts)
+    if status == "missing":
+        return ("missing", None, None)
+    if status != "file" or path is None:
+        return ("invalid", None, None)
+    raw_bytes = _read_regular_file_safely(path)
+    if raw_bytes is None:
+        return ("invalid", None, None)
+    decoded = _decode_validated_config_raw(raw_bytes)
+    if decoded is None:
+        return ("invalid", None, None)
+    return ("valid", decoded, raw_bytes)
 
 
 def _atomic_migrate_if_absent(root: Path, raw_bytes: bytes) -> str:
@@ -262,30 +293,178 @@ def load_plugin_config(data_dir: Path | str, *, migrate: bool = True) -> dict:
     always fail closed without creating or overwriting config files.
     """
     root = Path(data_dir).expanduser()
-    status, path = _inspect_relative_file(root, _CANONICAL_CONFIG_PARTS)
-    if status == "unsafe":
+    c_status, c_raw, _ = _load_raw_config_file(root, _CANONICAL_CONFIG_PARTS)
+    if c_status == "invalid":
         return fail_closed_plugin_config()
-    if status == "file" and path is not None:
-        raw_bytes = _read_regular_file_safely(path)
-        parsed = _parse_validated_config(raw_bytes) if raw_bytes is not None else None
-        return parsed if parsed is not None else fail_closed_plugin_config()
+    if c_status == "valid" and c_raw is not None:
+        return _normalize_plugin_config(c_raw)
 
-    legacy_status, legacy_path = _inspect_relative_file(root, _LEGACY_CONFIG_PARTS)
-    if legacy_status == "missing":
+    l_status, l_raw, l_bytes = _load_raw_config_file(root, _LEGACY_CONFIG_PARTS)
+    if l_status == "missing":
         return default_plugin_config()
-    if legacy_status == "unsafe" or legacy_path is None:
-        return fail_closed_plugin_config()
-    raw_bytes = _read_regular_file_safely(legacy_path)
-    parsed = _parse_validated_config(raw_bytes) if raw_bytes is not None else None
-    if parsed is None or raw_bytes is None:
+    if l_status == "invalid" or l_raw is None or l_bytes is None:
         return fail_closed_plugin_config()
     if migrate:
-        outcome = _atomic_migrate_if_absent(root, raw_bytes)
+        outcome = _atomic_migrate_if_absent(root, l_bytes)
         if outcome == "already_exists":
             return load_plugin_config(root, migrate=False)
         if outcome == "unsafe":
             return fail_closed_plugin_config()
-    return parsed
+    return _normalize_plugin_config(l_raw)
+
+
+def _normalize_watch_dir_key(raw: str) -> str:
+    return os.path.normpath(os.path.expanduser(raw.strip()))
+
+
+def _watch_dir_set(items: list[str]) -> frozenset[str]:
+    return frozenset(_normalize_watch_dir_key(item) for item in items if item.strip())
+
+
+def _self_name_set(items: list[str]) -> frozenset[str]:
+    return frozenset(item.strip().casefold() for item in items if item.strip())
+
+
+def _is_accessible_watch_dir(raw_path: str) -> bool:
+    """Return True only for an existing, readable, non-symlink absolute directory."""
+    cleaned = raw_path.strip()
+    if not cleaned or "\x00" in cleaned:
+        return False
+    expanded = os.path.normpath(os.path.expanduser(cleaned))
+    if not os.path.isabs(expanded):
+        return False
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(expanded, flags)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return os.access(expanded, os.R_OK | os.X_OK)
+
+
+def _canonical_has_unapplied_restrictions(canonical_raw: dict, legacy_raw: dict) -> bool:
+    """Return True when canonical defines stricter chat restrictions absent from legacy."""
+    c_default = canonical_raw.get("default_allowed_tier", "shareable")
+    l_default = legacy_raw.get("default_allowed_tier", "shareable")
+    if _TIER_STRICTNESS[c_default] > _TIER_STRICTNESS[l_default]:
+        return True
+    c_excl = {x.strip().casefold() for x in canonical_raw.get("exclude_sessions", []) if x.strip()}
+    l_excl = {x.strip().casefold() for x in legacy_raw.get("exclude_sessions", []) if x.strip()}
+    if c_excl - l_excl:
+        return True
+    c_tiers = {
+        k.strip().casefold(): v
+        for k, v in canonical_raw.get("session_tiers", {}).items()
+        if k.strip()
+    }
+    l_tiers = {
+        k.strip().casefold(): v
+        for k, v in legacy_raw.get("session_tiers", {}).items()
+        if k.strip()
+    }
+    for sid, c_tier in c_tiers.items():
+        if c_tier != "shareable" and sid not in l_excl:
+            l_tier = l_tiers.get(sid, "shareable")
+            if _TIER_STRICTNESS[c_tier] > _TIER_STRICTNESS[l_tier]:
+                return True
+    c_allow = {x.strip().casefold() for x in canonical_raw.get("allow_sessions", []) if x.strip()}
+    l_allow = {x.strip().casefold() for x in legacy_raw.get("allow_sessions", []) if x.strip()}
+    if c_default != "shareable":
+        for sid in c_allow:
+            if sid in c_tiers or sid in l_excl:
+                continue
+            l_eff = l_tiers.get(sid, l_default if sid in l_allow else "shareable")
+            if _TIER_STRICTNESS[c_default] > _TIER_STRICTNESS[l_eff]:
+                return True
+    has_canon_restriction = bool(
+        c_excl or any(t != "shareable" for t in c_tiers.values()) or c_default != "shareable"
+    )
+    if has_canon_restriction:
+        c_aliases = {
+            k.strip().casefold(): v.strip().casefold()
+            for k, v in canonical_raw.get("session_aliases", {}).items()
+            if k.strip() and v.strip()
+        }
+        l_aliases = {
+            k.strip().casefold(): v.strip().casefold()
+            for k, v in legacy_raw.get("session_aliases", {}).items()
+            if k.strip() and v.strip()
+        }
+        if any(l_aliases.get(k) != v for k, v in c_aliases.items()):
+            return True
+    return False
+
+
+def inspect_inbox_sync_scope(data_dir: Path | str, *, migrate: bool = True) -> dict:
+    """Validate canonical/legacy archive config alignment and watch_dirs before Hub sync.
+
+    Never writes to legacy `chat_allowlist.json` and never emits paths or raw diagnostics.
+    """
+    raw_dir = str(data_dir).strip()
+    if not raw_dir or "\x00" in raw_dir:
+        return {"ok": False, "reason": "invalid_config", "note": "本地数据目录配置无效，已暂停扫描。"}
+    root_str = os.path.normpath(os.path.expanduser(raw_dir))
+    try:
+        st = os.lstat(root_str)
+    except OSError:
+        return {"ok": False, "reason": "invalid_config", "note": "本地数据目录不可用，已暂停扫描。"}
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return {"ok": False, "reason": "invalid_config", "note": "本地数据目录不可用，已暂停扫描。"}
+    root = Path(root_str)
+
+    c_status, c_raw, _ = _load_raw_config_file(root, _CANONICAL_CONFIG_PARTS)
+    if c_status == "invalid":
+        return {"ok": False, "reason": "invalid_config", "note": "本地聊天配置无效或不可读，已暂停扫描，请先修复配置。"}
+    l_status, l_raw, l_bytes = _load_raw_config_file(root, _LEGACY_CONFIG_PARTS)
+    if l_status == "invalid":
+        return {"ok": False, "reason": "invalid_config", "note": "本地收件箱配置无效或不可读，已暂停扫描，请先修复配置。"}
+
+    if c_status == "missing" and l_status == "valid" and l_raw is not None and l_bytes is not None and migrate:
+        outcome = _atomic_migrate_if_absent(root, l_bytes)
+        if outcome == "unsafe":
+            return {"ok": False, "reason": "invalid_config", "note": "本地聊天配置目录异常，已暂停扫描。"}
+        if outcome == "already_exists":
+            c_status, c_raw, _ = _load_raw_config_file(root, _CANONICAL_CONFIG_PARTS)
+            if c_status != "valid":
+                return {"ok": False, "reason": "invalid_config", "note": "本地聊天配置无效或不可读，已暂停扫描，请先修复配置。"}
+        elif outcome == "migrated":
+            c_status, c_raw = "valid", l_raw
+
+    if c_status == "valid" and c_raw is not None:
+        c_cfg = _normalize_plugin_config(c_raw)
+        l_effective_raw = l_raw if (l_status == "valid" and l_raw is not None) else {}
+        l_cfg = _normalize_plugin_config(l_effective_raw) if l_effective_raw else default_plugin_config()
+        if (
+            _watch_dir_set(c_cfg["watch_dirs"]) != _watch_dir_set(l_cfg["watch_dirs"])
+            or _self_name_set(c_cfg["self_names"]) != _self_name_set(l_cfg["self_names"])
+            or _canonical_has_unapplied_restrictions(c_raw, l_effective_raw)
+        ):
+            return {
+                "ok": False,
+                "reason": "config_drift",
+                "note": "插件目录或归属配置与本地收件箱配置不一致，已暂停扫描，请先同步两边配置后再试。",
+            }
+        effective_watch_dirs = c_cfg["watch_dirs"]
+    elif l_status == "valid" and l_raw is not None:
+        effective_watch_dirs = _normalize_plugin_config(l_raw)["watch_dirs"]
+    else:
+        effective_watch_dirs = []
+
+    unique_dirs = sorted(_watch_dir_set(effective_watch_dirs))
+    unavailable = sum(1 for item in unique_dirs if not _is_accessible_watch_dir(item))
+    return {"ok": True, "reason": "ok", "unavailable_watch_dirs": unavailable}
 
 
 def decode_export(data: bytes) -> str:
@@ -553,7 +732,7 @@ class LocalOnly(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def summary(payload):
+def summary(payload, *, unavailable_watch_dirs: int = 0):
     """Translate a collector report to a minimal, privacy-safe action receipt."""
     report = payload.get("report") if isinstance(payload, dict) else None
     if not isinstance(report, dict) or report.get("collector") != "chat":
@@ -574,6 +753,15 @@ def summary(payload):
           or report["events_emitted"] != sum(counts.values()) + report.get("deleted_skipped", 0)
           or report.get("skipped_errors") or report.get("errors")):
         result.update(status="degraded", notes=["本次未能完整导入，请检查收件箱并重试。"])
+    if type(unavailable_watch_dirs) is int and unavailable_watch_dirs > 0:
+        missing_note = f"有 {unavailable_watch_dirs} 个已选本地导出目录不存在或不可访问，其余可用收件箱已照常检查。"
+        if result["status"] == "ok":
+            result["status"] = "degraded"
+            result["notes"] = [missing_note]
+        elif result["status"] == "degraded" and report.get("status") == "unconfigured":
+            result["notes"] = [missing_note]
+        else:
+            result.setdefault("notes", []).append(missing_note)
     return result
 
 
@@ -607,25 +795,28 @@ def main() -> None:
         allowed = False
     if not allowed:
         parser.error("A loopback Workbench endpoint is required")
-    data_dir_arg = args.data_dir or os.environ.get("RAW_MEMORY_DATA_DIR")
-    if data_dir_arg:
-        try:
-            candidate_dir = Path(data_dir_arg).expanduser()
-            if candidate_dir.is_dir():
-                load_plugin_config(candidate_dir, migrate=True)
-        except OSError:
-            pass
+    unavailable_watch_dirs = 0
+    data_dir_arg = args.data_dir if args.data_dir is not None else os.environ.get("RAW_MEMORY_DATA_DIR")
+    if data_dir_arg is not None and (args.data_dir is not None or data_dir_arg != ""):
+        scope = inspect_inbox_sync_scope(data_dir_arg, migrate=True)
+        if not scope["ok"]:
+            print(json.dumps({"status": "error", "notes": [scope["note"]]}, ensure_ascii=False))
+            return
+        unavailable_watch_dirs = scope["unavailable_watch_dirs"]
     url = args.endpoint.rstrip("/") + "/api/channels/sync"
     req = urllib.request.Request(
         url,
-        data=json.dumps({"collector": "chat", "since_days": 30.0}).encode("utf-8"),
+        data=json.dumps({"collector": "chat"}).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}), LocalOnly())
     try:
         with client.open(req, timeout=25) as resp:
-            result = summary(json.loads(resp.read(1024 * 1024)))
+            result = summary(
+                json.loads(resp.read(1024 * 1024)),
+                unavailable_watch_dirs=unavailable_watch_dirs,
+            )
     except urllib.error.HTTPError as exc:
         exc.close()
         result = {"status": "error", "notes": [f"Workbench HTTP {exc.code}"]}

@@ -46,6 +46,40 @@ final class ConfigMigrationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: ChatAmbientPolicy.legacyConfigURL(in: root).path))
     }
 
+    func testWorkbenchExclusionAfterMigrationStopsBothInputsAndCanBeLifted() throws {
+        let root = try makeTempRoot()
+        let legacy = ChatAmbientPolicy.legacyConfigURL(in: root)
+        let canonical = ChatAmbientPolicy.canonicalConfigURL(in: root)
+        let cfg = #"{"notif_capture_all_local_only":true,"ocr_capture_all_local_only":true,"session_aliases":{"orchardroom":"archive"}}"#
+        try write(cfg, to: legacy)
+        let title = "Orchard Room"
+        _ = ChatAmbientPolicy.load(from: root)
+        for key in ["archive", title, ChatAmbientPolicy.canonicalSessionID(for: title)] {
+            try write(#"{"exclude_sessions":["\#(key)"]}"#, to: legacy)
+            let policy = ChatAmbientPolicy.load(from: root)
+            for fromOCR in [true, false] {
+                XCTAssertNil(policy.resolveSession(for: title, knownSessions: [], fromOCR: fromOCR))
+                XCTAssertNotNil(policy.resolveSession(for: "Other Topic", knownSessions: [], fromOCR: fromOCR))
+            }
+        }
+        try write(#"{"exclude_sessions":[]}"#, to: legacy)
+        XCTAssertEqual(ChatAmbientPolicy.load(from: root).resolveSession(for: title, knownSessions: [])?.sid, "archive")
+        XCTAssertEqual(try String(contentsOf: canonical, encoding: .utf8), cfg)
+        try write(#"{"exclude_sessions":123}"#, to: legacy)
+        assertFailClosed(ChatAmbientPolicy.load(from: root), "ambiguous exclusions")
+    }
+
+    func testAmbientScopeSurvivesLatestHubSavingLegacyFieldNames() throws {
+        let root = try makeTempRoot()
+        try write(#"{"ocr_capture_all":true,"notif_capture_all":true}"#,
+                  to: ChatAmbientPolicy.legacyConfigURL(in: root))
+        for _ in 0..<2 {
+            let config = ChatAmbientPolicy.load(from: root)
+            XCTAssertTrue(config.isTitleAllowedForOCR("Test Hall"))
+            XCTAssertTrue(config.isTitleAllowedForNotif("Test Hall"))
+        }
+    }
+
     func testCanonicalPathIsLoadedAndPreferredOverLegacy() throws {
         let root = try makeTempRoot()
         let canonical = ChatAmbientPolicy.canonicalConfigURL(in: root)
