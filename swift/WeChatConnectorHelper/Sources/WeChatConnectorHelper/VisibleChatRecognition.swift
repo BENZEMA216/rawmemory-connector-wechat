@@ -199,7 +199,7 @@ extension NativeWeChatOCRSensor {
         let normName = resolved.name
         let sid = resolved.sid
         engine.rememberKnownSession(sid: sid, name: resolved.policyName)
-        let isGroup = groupHint || ChatAmbientPolicy.chatTitle(rawTitle).hasCount
+        let groupFromTitle = groupHint || ChatAmbientPolicy.chatTitle(rawTitle).hasCount
         let (tier, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: resolved.policyName,
                                                  observedTitle: rawTitle)
 
@@ -208,7 +208,7 @@ extension NativeWeChatOCRSensor {
         for raw in rawBodyObs {
             if let cleaned = raw.cleaned() {
                 chatObs.append(cleaned)
-            } else if isGroup, let rgba, !raw.isGreen, raw.confidence >= 0.30 {
+            } else if groupFromTitle, let rgba, !raw.isGreen, raw.confidence >= 0.30 {
                 // Vision often quantizes small faint 1-3 char gray group labels to 0.30 confidence.
                 // Retain only when pixel-verified on canvas and never allow emission as message text.
                 let sanitized = WeChatText.sanitize(raw.text, as: .ocr)
@@ -256,12 +256,12 @@ extension NativeWeChatOCRSensor {
                             let oLeft = (other.x - paneLeft) / paneWidth
                             let oMidY = other.y + other.h * 0.5
                             guard oLeft > relRight, (oLeft - relRight) <= 0.15 else { continue }
-                            if isGroup && Self.groupRoleBadges.contains(other.text) { continue }
+                            if groupFromTitle && Self.groupRoleBadges.contains(other.text) { continue }
                             let oBox = CGRect(x: other.x, y: other.y, width: other.w, height: other.h)
                             let oSurface = obsSurfaces[j]
                             let matchesPeerBubble = oSurface.isPeerBubble
                                 && abs(midY - oMidY) <= max(ob.h, other.h) * 2.0
-                            let matchesGroupLabel = isGroup
+                            let matchesGroupLabel = groupFromTitle
                                 && oSurface == .canvas && abs(midY - oMidY) <= max(ob.h, other.h) * 1.5
                             if (matchesPeerBubble || matchesGroupLabel),
                                rgba.hasHorizontalCanvasGap(leftBox: obBox, rightBox: oBox, isGreen: ob.isGreen && other.isGreen)
@@ -305,7 +305,7 @@ extension NativeWeChatOCRSensor {
             if var lastRow = rows.last, let anchor = lastRow.first {
                 let rowMidY = anchor.y + anchor.h * 0.5
                 let baseTol = min(0.012, max(0.003, min(anchor.h, ob.h) * 0.55))
-                let isAdjacentRoleBadge = isGroup
+                let isAdjacentRoleBadge = groupFromTitle
                     && !ob.isGreen && !anchor.isGreen
                     && (Self.groupRoleBadges.contains(ob.text) || Self.groupRoleBadges.contains(anchor.text))
                     && (ob.x >= anchor.x + anchor.w - 0.01 || anchor.x >= ob.x + ob.w - 0.01)
@@ -405,7 +405,7 @@ extension NativeWeChatOCRSensor {
                                          relWidth: relWidth, kind: .recall(actor: recall.actor, side: recallSide)))
                 continue
             }
-            if isGroup && !isSelfGreen && relCenter >= 0.25 && relCenter <= 0.75
+            if groupFromTitle && !isSelfGreen && relCenter >= 0.25 && relCenter <= 0.75
                 && (rgba == nil ? relLeft >= 0.15 : surface == .canvas)
                 && Self.isGroupSystemNotice(txt)
             {
@@ -429,6 +429,53 @@ extension NativeWeChatOCRSensor {
             }
             return false
         }
+
+        // An on-canvas label belongs only to the next incoming bubble in this frame.
+        // Use the same proximity and media checks for attribution and missing counts.
+        func followingBubble(at index: Int) -> LineEntry? {
+            guard let rgba, index + 1 < entries.count else { return nil }
+            let label = entries[index], next = entries[index + 1]
+            guard case .content("peer", _, .peerBubble(let fill), false) = next.kind else { return nil }
+            let gap = label.box.minY - next.box.maxY
+            let gapLimit = min(0.085, max(0.015, max(label.item.h, next.item.h) * 3.2))
+            guard gap >= -0.004, gap <= gapLimit, abs(label.relLeft - next.relLeft) <= 0.12,
+                  !Self.hasInterveningNonCanvasObject(
+                    labelBox: label.box, bubbleBox: next.box, bubbleFillLuma: fill, rgba: rgba
+                  ) else { return nil }
+            return next
+        }
+
+        // When Vision drops the member count, require two different, smaller names
+        // above separate peer bubbles. A lone caption or a short message cannot
+        // change chat type. Never use a previous window or alter the session key.
+        func hasVisibleGroup() -> Bool {
+            guard hasDistinctPeerBubbles, entries.count >= 4 else { return false }
+            var firstName: String?
+            for (i, line) in entries.enumerated() {
+                guard case .content("peer", false, .canvas, false) = line.kind,
+                      line.item.confidence >= 0.50, line.relLeft < 0.23,
+                      let next = followingBubble(at: i),
+                      line.item.h < next.item.h * 0.94,
+                      abs(line.relLeft - next.relLeft) < 0.055,
+                      line.item.text.range(of: timeRe, options: .regularExpression) == nil,
+                      Self.isPlausibleGroupSenderLabel(
+                        line.item.text, relLeft: line.relLeft, relWidth: line.relWidth,
+                        onCanvas: true, puncChars: puncChars
+                      ), let name = Self.normalizeGroupSenderLabel(line.item.text) else { continue }
+                let key = WeChatText.uiMarker(name).precomposedStringWithCompatibilityMapping
+                    .lowercased().filter { $0.isLetter || $0.isNumber }
+                guard !key.isEmpty else { continue }
+                // OCR can duplicate a stroke or substitute a glyph in a repeated
+                // caption. Do not use this difference to infer a second person.
+                if let firstName {
+                    if key.difference(from: firstName).count > 2 { return true }
+                } else {
+                    firstName = key
+                }
+            }
+            return false
+        }
+        let isGroup = groupFromTitle || hasVisibleGroup()
 
         enum PendingSender: Equatable {
             case none
@@ -499,32 +546,14 @@ extension NativeWeChatOCRSensor {
                     )
                     if hasDistinctPeerBubbles {
                         if surface == .canvas && plausibleLabel {
-                            if i + 1 < entries.count,
-                               case .content(let nextSide, _, let nextSurface, let nextLabelOnly) = entries[i + 1].kind,
-                               nextSide == "peer", !nextLabelOnly,
-                               case .peerBubble(let nextFillLuma) = nextSurface
-                            {
-                                let next = entries[i + 1]
-                                let gapBelow = ln.y - (next.item.y + next.item.h)
-                                let maxLabelGap = min(0.085, max(0.015, max(ln.h, next.item.h) * 3.2))
-                                let horizontalMatch = abs(entry.relLeft - next.relLeft) <= 0.12
-                                let blockedByMedia = rgba.map {
-                                    Self.hasInterveningNonCanvasObject(
-                                        labelBox: entry.box,
-                                        bubbleBox: next.box,
-                                        bubbleFillLuma: nextFillLuma,
-                                        rgba: $0
-                                    )
-                                } ?? false
-                                if gapBelow >= -0.004 && gapBelow <= maxLabelGap && horizontalMatch && !blockedByMedia {
-                                    if let rgba, let label = checkSenderLabel(ln, in: rgba, budget: &senderCheckBudget),
-                                       let cleanedName = Self.normalizeGroupSenderLabel(label) {
-                                        pendingSender = .named(cleanedName)
-                                    } else {
-                                        pendingSender = .anonymousPeer
-                                    }
-                                    continue
+                            if followingBubble(at: i) != nil {
+                                if let rgba, let label = checkSenderLabel(ln, in: rgba, budget: &senderCheckBudget),
+                                   let cleanedName = Self.normalizeGroupSenderLabel(label) {
+                                    pendingSender = .named(cleanedName)
+                                } else {
+                                    pendingSender = .anonymousPeer
                                 }
+                                continue
                             }
                             // Orphaned on-canvas sender label (e.g. above a photo/sticker): drop cleanly.
                             pendingSender = .none

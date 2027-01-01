@@ -1059,7 +1059,7 @@ final class GroupSenderReliabilityTests: XCTestCase {
             ])
             let (_, events) = try XCTUnwrap(recognizeAuto(img, window: UInt32(745 + labels.count)))
             XCTAssertFalse(events.isEmpty)
-            XCTAssertTrue(events.allSatisfy { ($0["context"] as? [String: Any])?["is_group"] as? Bool == false })
+            XCTAssertTrue(events.allSatisfy { ($0["context"] as? [String: Any])?["is_group"] as? Bool == false }, "caption count \(labels.count) \(summarize(events))")
             XCTAssertTrue(events.allSatisfy { $0["actor"] as? String == "AMBER" })
         }
     }
