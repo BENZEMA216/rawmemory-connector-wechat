@@ -62,7 +62,7 @@ final class ChatIdentityIntegrationTests: XCTestCase {
         for notice in ["“你”撤回了一条消息", "\"You\" recalled a message", "“self”撤回了一条消息", "“我”撤回了一条消息"] {
             XCTAssertEqual(WeChatRichContext.parseRecallNotice(notice)?.actor, "peer", notice)
         }
-        for notice in ["你撤回了一条消息", "You recalled a message"] {
+        for notice in ["你撤回了一条消息", "你 撤回了一条消息", "You recalled a message"] {
             XCTAssertEqual(WeChatRichContext.parseRecallNotice(notice)?.actor, "self")
         }
         XCTAssertEqual(WeChatRichContext.parseRecallNotice("“桃花”撤回了一条消息")?.actor, "桃花")
@@ -70,6 +70,11 @@ final class ChatIdentityIntegrationTests: XCTestCase {
 
     func testMissingOrRepeatingSubtitleCannotShiftReplyOrCodeIntoActor() throws {
         let title = "\(room) (22)"
+        for heading in [title + " 🔕", "\(room)（22）"] {
+            let repeated = try incoming([heading, title, "松树：请看清单"])
+            XCTAssertEqual(repeated["actor"] as? String, "松树")
+            XCTAssertEqual((repeated["content"] as? Event)?["text"] as? String, "请看清单")
+        }
         for text in ["「原作者：草稿」\n请看第二版", "回复作者: 先确认", "https://example.invalid/fixture", "09:45 开始"] {
             let event = try incoming([title, text])
             XCTAssertEqual(event["actor"] as? String, "peer")

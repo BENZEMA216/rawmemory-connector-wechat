@@ -1028,6 +1028,63 @@ final class GroupSenderReliabilityTests: XCTestCase {
     }
 
     // 10. Names hidden (group nicknames OFF): short consecutive peer messages must never be swallowed as sender labels
+    func testBadgeWithoutVisibleNameDoesNotBecomeAMessage() throws {
+        let image = try renderGroupWindow(height: 2200, title: "STANDALONE REPRO (8)", labels: [
+            RenderedLabel(text: "", yTopFromTop: 200, prefixBadgeText: "群主", prefixBadgeFill: .hex(235, 165, 55)),
+            RenderedLabel(text: "", yTopFromTop: 360, prefixBadgeText: "管理员", prefixBadgeFill: .hex(62, 181, 117))
+        ], bubbles: [
+            RenderedBubble(side: "peer", lines: ["今晚八点发版"], yTopFromTop: 242, width: 300),
+            RenderedBubble(side: "peer", lines: ["测试已经通过"], yTopFromTop: 402, width: 300)
+        ])
+        let events = try XCTUnwrap(recognizeAuto(image, window: 761)).1
+        XCTAssertEqual(events.compactMap { ($0["content"] as? [String: String])?["text"] }, ["今晚八点发版", "测试已经通过"])
+        XCTAssertEqual(events.compactMap { $0["actor"] as? String }, ["peer", "peer"])
+    }
+
+    func testVoiceMessageSeparatesLabelFromNextMessage() throws {
+        let image = try renderGroupWindow(height: 2200, title: "VOICE REPRO (12)", labels: [
+            RenderedLabel(text: "Frank", yTopFromTop: 200)
+        ], bubbles: [
+            RenderedBubble(side: "peer", lines: ["Unlabelled message after voice bubble"], yTopFromTop: 294, width: 640)
+        ], mediaBoxes: [
+            .init(xFromPaneLeft: 132, yTopFromTop: 232, width: 90, height: 48, fill: .hex(255,255,255), borderFill: nil),
+            .init(xFromPaneLeft: 150, yTopFromTop: 246, width: 14, height: 20, fill: .hex(38,38,38), borderFill: nil)
+        ])
+        let events = try XCTUnwrap(recognizeAuto(image, window: 762)).1
+        XCTAssertEqual(events.compactMap { $0["actor"] as? String }, ["peer"])
+    }
+
+    func testShortQuoteContinuationDoesNotSwitchSides() throws {
+        let theme = Theme.lightWeChat4
+        let image = try renderGroupWindow(height: 2200, title: "SELF QUOTE REPRO (10)", bubbles: [
+            RenderedBubble(side: "self", lines: ["我来跟进"], yTopFromTop: 220, width: 180),
+            RenderedBubble(side: "self", lines: ["Carol: 请大家确认本周三上午评审文档", "谢谢"], yTopFromTop: 288,
+                           width: 480, fontSize: 22, padX: 14, padY: 10, linePitch: 28,
+                           fillOverride: theme.quoteFill, textColorOverride: theme.quoteText)
+        ])
+        let events = try XCTUnwrap(recognizeAuto(image, window: 763)).1
+        XCTAssertEqual(events.compactMap { $0["actor"] as? String }, ["self"])
+        XCTAssertTrue((events.first?["content"] as? [String: String])?["text"]?.hasSuffix("谢谢") ?? false)
+    }
+
+    func testMixedScriptFaintLabelIsRecheckedOnItsOwnPixels() throws {
+        let image = try renderGroupWindow(height: 2200, title: "WEAK NONCJK REPRO (9)", labels: [
+            RenderedLabel(text: "小A", yTopFromTop: 200, fontSize: 19, colorOverride: NSColor(calibratedWhite: 0.72, alpha: 1))
+        ], bubbles: [
+            RenderedBubble(side: "peer", lines: ["Message from XiaoA"], yTopFromTop: 226, width: 400)
+        ])
+        let pane = sensor.detectPaneLeft(cgImage: image, hasSidebar: true)
+        let floor = sensor.inputBoundary(cgImage: image, paneLeft: pane)
+        let header = try XCTUnwrap(sensor.readChatHeader(image, paneLeft: pane))
+        let region = CGRect(x: pane, y: floor, width: 1 - pane, height: header.bodyTop - floor)
+        var (items, pixels) = try sensor.runVisionOCRWithBuffer(on: image, probeGreen: true, region: region)
+        for i in items.indices where items[i].text == "小A" { items[i].confidence = 0.30 }
+        let events = try XCTUnwrap(sensor.buildEvents(observations: items, paneLeft: pane, overrideTitle: header.label,
+                                                      policy: policy, window: 764, inputFloor: floor,
+                                                      headerBottom: header.bodyTop, rgba: pixels)).1
+        XCTAssertEqual(events.compactMap { $0["actor"] as? String }, ["小A"])
+    }
+
     func testTwoVisibleSendersWhenTheHeaderOmitsTheCount() throws {
         // With no count in either title, two independent label/bubble pairs
         // establish a group. Never fold those names into the messages.
