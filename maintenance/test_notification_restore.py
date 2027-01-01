@@ -593,3 +593,169 @@ class RecoveryTests(unittest.TestCase):
         self.store.rebuild_from_l0()
         self.assertEqual(self.preview()["eligible"], 0)
         self.assertEqual(self.store.list_raw(agent=False, sources=["wechat"]), [])
+
+    def test_middle_dot_title_parsing_preserves_single_internal_and_trims_ui_dots(self):
+        self.assertEqual(source.chat_title("项目·讨论"), ("项目·讨论", False))
+        self.assertEqual(source.chat_title("项目 · 讨论 (12) 🔕"), ("项目 · 讨论", True))
+        self.assertEqual(source.chat_title("A · B · C"), ("A · B · C", False))
+        self.assertEqual(source.chat_title("· 项目·讨论 ·"), ("项目·讨论", False))
+        self.assertEqual(source.chat_title("··· 项目·讨论 ···"), ("项目·讨论", False))
+        self.assertEqual(source.chat_title("项目 ··· 讨论"), ("项目 讨论", False))
+        self.assertEqual(source.chat_title("项目 · · 讨论"), ("项目 讨论", False))
+        self.assertEqual(source.chat_title("项目 · (12)"), ("项目", True))
+        self.assertEqual(source.chat_title("项目 (12) ·"), ("项目", True))
+        self.assertEqual(source.chat_title("···"), ("", False))
+        self.assertEqual(source.chat_title("·"), ("", False))
+        # Exact identities keep U+00B7, U+2022, U+30FB, and plain forms distinct,
+        # while spaced U+00B7 shares key/sid with unspaced U+00B7.
+        self.assertEqual(source.sid("项目 · 讨论"), source.sid("项目·讨论"))
+        ids = {
+            source.sid("项目·讨论"),
+            source.sid("项目•讨论"),
+            source.sid("项目・讨论"),
+            source.sid("项目讨论"),
+        }
+        self.assertEqual(len(ids), 4)
+        # Ordinary titles keep their historical IDs.
+        self.assertEqual(source.sid("实验房间"), source.legacy_sid("实验房间"))
+        self.assertEqual(source.sid("A-B"), source.legacy_sid("A-B"))
+        self.assertEqual(source.sid("Dr. Chen"), source.legacy_sid("Dr. Chen"))
+        self.insert(title="···")
+        self.insert(title="·")
+        self.assertEqual(self.preview().get("system"), 2)
+
+    def test_middle_dot_exclusions_fold_confusables_without_broadening_plain_punctuation(self):
+        self.configure(ambient_exclude_titles=["项目·讨论", "A-B", "v2.0"])
+        for variant in (
+            "项目·讨论",
+            "项目 · 讨论 (16)",
+            "项目•讨论",
+            "项目・讨论",
+            "项目‧讨论",
+            "项目∙讨论",
+            "项目⋅讨论",
+            "项目讨论",
+        ):
+            self.insert("私密内容", title=variant)
+        self.insert("允许连字符不同", title="AB")
+        self.insert("允许点号不同", title="v20")
+        self.insert("允许中点不命中连字符", title="A·B")
+        result = self.preview()
+        self.assertEqual((result.get("excluded"), result["eligible"]), (8, 3))
+
+        # Old stripped exclusions, legacy ambient SID exclusions, and legacy alias-hop exclusions still block.
+        self.setUp()
+        legacy_a = source.legacy_sid("星云·甲")
+        legacy_b = source.legacy_sid("星云·乙")
+        self.configure(
+            ambient_exclude_titles=["星云丙"],
+            exclude_sessions=[legacy_a, "skip-legacy"],
+            session_aliases={legacy_b: "skip-legacy"},
+        )
+        self.insert("甲消息", title="星云·甲")
+        self.insert("乙消息", title="星云 · 乙")
+        self.insert("丙消息", title="星云·丙")
+        res2 = self.preview()
+        self.assertEqual((res2.get("excluded"), res2["eligible"]), (3, 0))
+
+    def test_dotted_title_does_not_reroute_into_non_dotted_alias_and_preserves_exact_alias(self):
+        plain_sid = source.sid("项目讨论")
+        self.history(sid="wx_imp_plain", name="项目讨论", offset=-7200000, native="imp-plain")
+        self.configure(
+            session_aliases={
+                "项目讨论": "wx_imp_plain",
+                plain_sid: "wx_imp_plain",
+                "核心·组": "wx_imp_dotted",
+            }
+        )
+        self.insert("非同名群消息", title="项目 · 讨论")
+        self.insert("显式别名群消息", title="核心 · 组", offset=1000)
+        self.assertEqual(self.apply()["created"], 2)
+        rows = {
+            r["content"]["text"]: (r["context"]["session_id"], r["context"]["session_name"], r["privacy"]["tier"])
+            for r in self.store.list_raw(agent=False, sources=["wechat"])
+            if r["kind"] == "notification_message"
+        }
+        self.assertEqual(
+            rows["非同名群消息"], (source.sid("项目·讨论"), "项目 · 讨论", "local_only")
+        )
+        self.assertNotEqual(rows["非同名群消息"][0], "wx_imp_plain")
+        self.assertEqual(rows["显式别名群消息"], ("wx_imp_dotted", "核心 · 组", "local_only"))
+
+    def test_middle_dot_legacy_tombstone_redaction_dedup_prior_banner_and_recall(self):
+        import notification_plan as plan
+
+        # 1. Legacy tombstone under old stripped SID/name survives cold rebuild.
+        tomb_id = self.history(
+            sid=source.legacy_sid("项目·讨论"),
+            name="项目讨论",
+            text="已撤回旧记录",
+            kind="visible_message",
+            native="old-tomb",
+        )
+        self.store.delete_raw(tomb_id)
+        self.store.rebuild_from_l0()
+        self.insert("已撤回旧记录", title="项目·讨论")
+        self.assertEqual((self.preview().get("withdrawn"), self.preview()["eligible"]), (1, 0))
+
+        # 2. Redacted record under confusable dot title suppresses unredacted re-import at same timestamp.
+        self.setUp()
+        redacted_id = self.history(
+            sid=source.legacy_sid("设计·评审"),
+            name="设计•评审",
+            text="[redacted]",
+            kind="visible_message",
+            native="old-redacted",
+        )
+        self.store.update_raw_privacy(redacted_id, "redacted")
+        self.insert("原始未脱敏文字", title="设计·评审")
+        self.assertEqual((self.preview().get("withdrawn"), self.preview()["eligible"]), (1, 0))
+
+        # 3. Cross-channel duplicate suppression across U+2022 OCR record and U+00B7 notification (incl. group sender).
+        self.setUp()
+        self.history(
+            sid=source.sid("研发•核心"),
+            name="研发•核心",
+            group=True,
+            actor="张•三",
+            text="方案已确认",
+            kind="visible_message",
+            native="ocr-dup",
+        )
+        self.insert("张·三: 方案已确认", title="研发·核心 (12)")
+        self.insert("张·三: 方案已确认", title="研发·核心 (12)", offset=20000)
+        dup_preview = self.preview()
+        self.assertEqual(
+            (dup_preview.get("recorded"), dup_preview.get("possible_duplicate"), dup_preview["eligible"]),
+            (1, 1, 0),
+        )
+
+        # 4. Prior deleted live banner hashed with legacy stripped SID and legacy stripped 1:1 author.
+        self.setUp()
+        title = "样本·盒"
+        text = "旧横幅正文"
+        old_sid = source.legacy_sid(title)
+        old_fp = plan.fingerprint(f"wx_notif|{old_sid}|{self.when // 600000}|样本盒|{source.normalized(text)}")
+        old_banner_id = self.history(
+            sid=old_sid,
+            name="样本盒",
+            text=text,
+            kind="notification_message",
+            native=f"wechat:{old_sid}:notif:{old_fp}",
+        )
+        self.store.delete_raw(old_banner_id)
+        self.insert(text, title=title)
+        with (
+            patch.object(plan.RawLog, "_records", return_value=[]),
+            patch.object(plan.replay_guards, "gaps", return_value=[]),
+        ):
+            self.assertEqual((self.preview().get("prior_banner"), self.preview()["eligible"]), (1, 0))
+
+        # 5. Recall protection across middle-dot confusables without affecting unrelated plain punctuation.
+        self.setUp()
+        self.insert("要被撤回的话", title="星河·组")
+        self.insert("撤回了一条消息", title="星河•组", offset=1000)
+        self.insert("不应受影响", title="AB", offset=2000)
+        self.insert("撤回了一条消息", title="A-B", offset=3000)
+        rec_preview = self.preview()
+        self.assertEqual((rec_preview.get("withdrawn"), rec_preview["eligible"]), (3, 1))

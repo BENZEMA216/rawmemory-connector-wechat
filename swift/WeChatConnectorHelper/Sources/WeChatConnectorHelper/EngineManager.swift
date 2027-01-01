@@ -36,7 +36,8 @@ struct ChatAmbientPolicy: Equatable {
         "朋友权限", "发现", "文件", "图片", "视频", "链接", "音乐", "新建群聊", "选择联系人",
         "moments", "channels", "mini program", "settings", "preferences", "favorites",
     ]
-    private static let iconArtifactGlyphs = Set("□▢◯⊕⊗✕×≡⋮⋯▸▾◂▴⊞⊡🔔🔕📌·…".unicodeScalars)
+    private static let iconArtifactGlyphs = Set("□▢◯⊕⊗✕×≡⋮⋯▸▾◂▴⊞⊡🔔🔕📌…".unicodeScalars)
+    private static let edgeControls = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·"))
     private static let singleBoxGlyphs: Set<Character> = ["回", "口", "囗", "十", "一", "二", "三", "丨", "日", "目", "田"]
 
     // Window captions, Vision and notification titles must agree about muted groups.
@@ -44,10 +45,13 @@ struct ChatAmbientPolicy: Equatable {
     static func chatTitle(_ raw: String) -> (display: String, hasCount: Bool) {
         var s = raw.precomposedStringWithCompatibilityMapping
         s = s.unicodeScalars.filter { !iconArtifactGlyphs.contains($0) }.map(String.init).joined()
-        s = WeChatText.singleLine(s)
+        if s.contains("·") {
+            s = s.replacingOccurrences(of: #"·(?:\s*·)+"#, with: " ", options: .regularExpression)
+        }
+        s = WeChatText.singleLine(s).trimmingCharacters(in: edgeControls)
         if let range = s.range(of: #"\s*[（(]\s*\d+\s*[）)]$"#, options: .regularExpression) {
             s.removeSubrange(range)
-            return (s, true)
+            return (s.trimmingCharacters(in: edgeControls), true)
         }
         return (s, false)
     }
@@ -154,9 +158,10 @@ struct ChatAmbientPolicy: Equatable {
         if !sessionTiers.isEmpty {
             let observed = observedTitle ?? sessionName
             let originalID = Self.canonicalSessionID(for: observed)
-            let titles = Set([key, Self.canonicalSessionKey(for: observed)])
+            let titles = restrictionKeys(for: sessionName).union(restrictionKeys(for: observed))
             for (name, limit) in sessionTiers where
-                name == sessionID || name == originalID || titles.contains(Self.canonicalSessionKey(for: name)) {
+                name == sessionID || name == originalID ||
+                    Self.matchesRestriction(Self.canonicalSessionKey(for: name), against: titles) {
                 switch limit {
                 case "shareable": break
                 case "redacted": tier = "redacted"
@@ -168,9 +173,10 @@ struct ChatAmbientPolicy: Equatable {
     }
 
     func isTitleExcluded(_ title: String) -> Bool {
-        let key = Self.canonicalSessionKey(for: title)
-        return workbenchExclusions.contains(key)
-            || ambientExcludeTitles.contains(key)
+        guard !workbenchExclusions.isEmpty || !ambientExcludeTitles.isEmpty else { return false }
+        let keys = restrictionKeys(for: title)
+        return workbenchExclusions.contains { Self.matchesRestriction($0, against: keys) }
+            || ambientExcludeTitles.contains { Self.matchesRestriction($0, against: keys) }
             || ambientExcludeTitles.contains(Self.normalizeTitle(title).lowercased())
             || ambientExcludeTitles.contains(title.lowercased())
     }

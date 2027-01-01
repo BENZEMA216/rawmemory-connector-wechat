@@ -63,7 +63,23 @@ def binding(notice, policy):
         return None
     name = policy["names"].get(session) or n
     keys.update(x for route in routes for x in route)
-    if any(source.key(x) in policy["excluded"] for x in keys | {notice.title, name}):
+    legacy_name = " ".join(n.translate(source.STRIP_DOT_CONFUSABLES).split())
+    legacy_alias_keys = {
+        k
+        for k in (
+            source.legacy_sid(notice.title),
+            source.legacy_sid(name),
+            source.restriction_key(notice.title),
+            source.compact_mixed(legacy_name),
+            legacy_name,
+        )
+        if k
+    }
+    restriction_targets = set(keys) | {notice.title, name} | legacy_alias_keys
+    for legacy_k in legacy_alias_keys:
+        if legacy_k in aliases:
+            restriction_targets.update(path_to_session(legacy_k, aliases))
+    if any(rk in policy["excluded"] for x in restriction_targets for rk in source.restriction_keys(x)):
         return None
     if name != n and source.blocked(source.Notice("", 0, name, notice.body), notice.body):
         return None
@@ -86,10 +102,12 @@ class History:
         self.aliases = policy["bindings"]
         self.identities = defaultdict(set)
         self.items = defaultdict(list)
+        self.folded_items = defaultdict(list)
         self.native = set()
         self.current = set()
         self.removed = set()
         self.recalled = set()
+        self.recalled_folded = set()
         self.groups = set()
         self.deliveries = defaultdict(list)
         for notice in notices:
@@ -118,7 +136,7 @@ class History:
         deleted = log.deleted_ids()
         for r in db.execute(
             """
-            SELECT id, t_start, source_id, kind, deleted, body_text, actor, valid_until,
+            SELECT id, t_start, source_id, kind, deleted, privacy_tier, body_text, actor, valid_until,
                    json_extract(event_json,'$.context.session_id') AS session,
                    json_extract(event_json,'$.context.session_name') AS name,
                    json_extract(event_json,'$.context.recalled') AS recalled,
@@ -131,7 +149,12 @@ class History:
             (start, end),
         ):
             self.native.add(r["source_id"])
-            removed = r["deleted"] or r["id"] in deleted or r["valid_until"] is not None
+            removed = (
+                r["deleted"]
+                or r["id"] in deleted
+                or r["valid_until"] is not None
+                or r["privacy_tier"] == "redacted"
+            )
             (self.removed if removed else self.current).add(r["source_id"])
             self.add(
                 r["t_start"],
@@ -165,7 +188,8 @@ class History:
                     continue
                 ctx = entry.get("context") or {}
                 self.native.add(entry["provenance"]["source_id"])
-                if entry["id"] in deleted:
+                l0_removed = entry["id"] in deleted or (entry.get("privacy") or {}).get("tier") == "redacted"
+                if l0_removed:
                     self.removed.add(entry["provenance"]["source_id"])
                 self.add(
                     t,
@@ -173,7 +197,7 @@ class History:
                     ctx.get("session_name"),
                     entry.get("content", {}).get("text"),
                     entry.get("actor"),
-                    entry["id"] in deleted,
+                    l0_removed,
                     ctx.get("recalled") or ctx.get("message_state") == "recalled",
                     ctx.get("bubble_side") == "self",
                     ctx.get("is_group"),
@@ -184,6 +208,9 @@ class History:
                 resolved = binding(notice, policy)
                 if resolved:
                     self.recalled.add(resolved[0])
+                fk = source.restriction_key(notice.title)
+                if fk:
+                    self.recalled_folded.add(fk)
 
     def add(self, at, sid, name, text, actor, deleted, recall, self_sent, group, banner):
         session = canonical(sid, self.aliases)
@@ -202,6 +229,9 @@ class History:
             self.items[session].append(item)
         if name:
             self.items[source.key(name)].append(item)
+            fk = source.restriction_key(name)
+            if fk:
+                self.folded_items[fk].append(item)
 
     def separate_delivery(self, notice, item):
         # A live 10-minute fingerprint may cover two identical OS deliveries.
@@ -230,9 +260,10 @@ class History:
             return "excluded", None
         sid, name = target
         label = source.key(notice.title)
+        folded = source.restriction_key(notice.title)
         if self.identities.get(label) and self.identities[label] != {sid}:
             return "ambiguous", None
-        if sid in self.recalled or source.RECALL.search(notice.body):
+        if sid in self.recalled or (folded and folded in self.recalled_folded) or source.RECALL.search(notice.body):
             return "withdrawn", None
         if native_id(notice) in self.removed or replay_guards.deleted_native(
             db, "wechat", CONNECTOR, native_id(notice)
@@ -248,11 +279,32 @@ class History:
         tokens = {source.normalized(t) for t in (text, notice.body, body)}
         matches = []
         accounted = set()
-        entries = self.items.get(sid, []) + self.items.get(label, [])
+        exact_entries = self.items.get(sid, []) + self.items.get(label, [])
         # A known outgoing message belongs to the owner, not to the notification's sender.
-        outgoing_deletes = {x.at for x in entries if x.deleted and x.self_sent}
-        sessions = {sid, source.sid(notice.title)}
+        outgoing_deletes = {x.at for x in exact_entries if x.deleted and x.self_sent}
+        legacy_display = " ".join(display.translate(source.STRIP_DOT_CONFUSABLES).split())
+        legacy_sids = {s for s in (source.legacy_sid(notice.title), source.legacy_sid(name)) if s}
+        sessions = {sid, source.sid(notice.title)} | legacy_sids
         sessions.update(k for k in self.aliases if canonical(k, self.aliases) == sid)
+        legacy_alias_keys = legacy_sids | {
+            k for k in (folded, source.compact_mixed(legacy_display), legacy_display) if k
+        }
+        for legacy in legacy_alias_keys:
+            if legacy in self.aliases:
+                legacy_target = canonical(legacy, self.aliases)
+                if legacy_target:
+                    sessions.add(legacy_target)
+                    sessions.update(k for k in self.aliases if canonical(k, self.aliases) == legacy_target)
+        seen = set()
+        entries = []
+        for bucket_items in (
+            [self.items.get(s, []) for s in sessions]
+            + [self.items.get(label, []), self.folded_items.get(folded, []) if folded else []]
+        ):
+            for item in bucket_items:
+                if id(item) not in seen:
+                    seen.add(id(item))
+                    entries.append(item)
         for session in sessions:
             if any(
                 abs(t - notice.time) <= 3000 and t not in outgoing_deletes
@@ -270,7 +322,8 @@ class History:
                 and sender
                 and not item.deleted
                 and item.actor not in {"", "peer", "unknown", name}
-                and source.key(item.actor) != source.key(sender)
+                and source.restriction_key(item.actor) != source.restriction_key(name)
+                and source.restriction_key(item.actor) != source.restriction_key(sender)
             ):
                 continue
             if item.text in tokens or any(
@@ -293,9 +346,16 @@ class History:
         if matches:
             return ("recorded" if min(matches) <= 3000 else "possible_duplicate"), None
         # Cover a deleted live banner even when the old body is no longer indexed.
+        legacy_authors = {
+            " ".join(a.translate(source.STRIP_DOT_CONFUSABLES).split())
+            for a in (source.display(notice.title), name)
+        }
+        authors = {sender or actor, actor, source.display(notice.title), name, "peer"} | {
+            a for a in legacy_authors if a
+        }
         for s in sessions:
             for bucket in range((notice.time - 3000) // 600000, (notice.time + 3000) // 600000 + 1):
-                for author in {sender or actor, actor, source.display(notice.title), name, "peer"}:
+                for author in authors:
                     for content in tokens:
                         token = fingerprint(f"wx_notif|{s}|{bucket}|{author}|{content}")
                         key = f"wechat:{s}:notif:{token}"

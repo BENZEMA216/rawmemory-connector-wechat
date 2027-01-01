@@ -106,7 +106,10 @@ RECALL = re.compile(
 SENDER = re.compile(r"([^:：\r\n]{1,36})[:：]\s*(.+)", re.DOTALL)
 PREFIXES = re.compile(r"^(?:\[(?:\d+条|有人@我)]\s*)+")
 QUOTED_OR_CODE = re.compile(r"""^(?:[「『“"'>【({\[\x60]|回复|回覆|reply(?:ing)?\s+to\b)""", re.IGNORECASE)
-ICONS = str.maketrans("", "", "□▢◯⊕⊗✕×≡⋮⋯▸▾◂▴⊞⊡🔔🔕📌·…")
+ICONS = str.maketrans("", "", "□▢◯⊕⊗✕×≡⋮⋯▸▾◂▴⊞⊡🔔🔕📌…")
+DOT_RUNS = re.compile(r"·(?:\s*·)+")
+DOT_CONFUSABLES = "\u00b7\u2022\u30fb\u2027\u2219\u22c5"
+STRIP_DOT_CONFUSABLES = str.maketrans("", "", DOT_CONFUSABLES)
 
 
 def digest(value) -> str:
@@ -115,8 +118,10 @@ def digest(value) -> str:
 
 def chat_title(s: str) -> tuple[str, bool]:
     clean = unicodedata.normalize("NFKC", s).translate(ICONS)
-    name, count = re.subn(r"\s*\(\s*\d+\s*\)$", "", " ".join(clean.split()))
-    return name, bool(count)
+    clean = DOT_RUNS.sub(" ", clean)
+    clean = " ".join(clean.split()).strip(" ·")
+    name, count = re.subn(r"\s*\(\s*\d+\s*\)$", "", clean)
+    return name.strip(" ·"), bool(count)
 
 
 def display(s: str) -> str:
@@ -132,9 +137,25 @@ def key(s: str) -> str:
     return "".join(display(s).split()).lower()
 
 
+def restriction_key(s: str) -> str:
+    # Fold middle-dot confusables ONLY for restrictions (exclusions, recalls,
+    # withdrawals, tombstones, redactions, duplicate suppression), never grants.
+    return key(s).translate(STRIP_DOT_CONFUSABLES)
+
+
+def restriction_keys(s: str) -> set[str]:
+    return {k for k in (key(s), restriction_key(s)) if k}
+
+
 def sid(name: str) -> str:
     # Same local grouping key as ChatAmbientPolicy, without granting access.
     return "wx_amb_" + sha1(key(name).encode(), usedforsecurity=False).hexdigest()[:12]
+
+
+def legacy_sid(name: str) -> str:
+    # Historical ambient ID where embedded U+00B7 (and dot confusables) were stripped.
+    fk = restriction_key(name)
+    return "wx_amb_" + sha1(fk.encode(), usedforsecurity=False).hexdigest()[:12] if fk else ""
 
 
 def compact_mixed(s: str) -> str:
@@ -228,7 +249,7 @@ def policy(root: Path) -> dict:
             for item in group.get(name, []):
                 if not isinstance(item, str):
                     raise TypeError("Invalid exclusion")
-                excluded.add(key(item))
+                excluded.update(restriction_keys(item))
     return {
         "bindings": cfg["session_aliases"],
         "names": cfg["session_display_names"],
