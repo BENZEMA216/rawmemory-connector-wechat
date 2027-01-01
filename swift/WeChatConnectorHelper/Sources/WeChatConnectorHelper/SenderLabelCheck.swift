@@ -2,6 +2,32 @@ import CoreGraphics
 import Foundation
 
 extension NativeWeChatOCRSensor {
+    /// Read only the nickname band to the right of the avatar, above the
+    /// peer bubble. A failed read is an unknown speaker, never body text.
+    func readBesideAvatar(_ box: CGRect, _ sample: AvatarSample, _ body: RGBABuffer, _ budget: inout Int) -> ObsItem? {
+        let tile = sample.bounds, area = body.area
+        let left = tile.maxX + tile.width * 0.02
+        let bottom = max(sample.line.maxY + 0.10 * tile.height, tile.minY + 0.31 * tile.height)
+        let top = min(area.maxY, tile.maxY + tile.height * 0.07)
+        let right = min(area.maxX, box.maxX + 0.5 * tile.width)
+        guard box.maxX > left + tile.width * 0.10, box.midY > bottom, top > bottom,
+              budget > 0, !isPaused(), !Task.isCancelled else { return nil }
+        budget -= 1
+        let region = CGRect(x: (left - area.minX) / area.width, y: (bottom - area.minY) / area.height,
+                            width: (right - left) / area.width, height: (top - bottom) / area.height)
+        guard let labels = try? runVisionOCR(on: body.image, probeGreen: false, region: region),
+              labels.count == 1, var label = labels[0].cleaned(), label.confidence >= 0.5 else { return nil }
+        label.x = area.minX + label.x * area.width
+        label.y = area.minY + label.y * area.height
+        label.w *= area.width
+        label.h *= area.height
+        let page = CGRect(x: label.x, y: label.y, width: label.w, height: label.h)
+        guard page.maxX < right - 0.03 * tile.width, page.minX > left, page.intersects(box),
+              Self.classifyLineSurface(box: page, isGreen: false, rgba: body) == .canvas else { return nil }
+        label.labelOnly = true
+        return label
+    }
+
     /// Called only for a label already associated with a peer bubble. A local Vision read
     /// gets the full strokes of tiny gray characters that can disappear at window scale.
     func checkSenderLabel(_ item: ObsItem, in crop: RGBABuffer, budget: inout Int) -> String? {

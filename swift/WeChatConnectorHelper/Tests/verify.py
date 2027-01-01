@@ -16,13 +16,13 @@ HERE = Path(__file__).resolve().parent
 ROUTE = "/api/v2/events/batch"
 
 
-def build_probe(root: Path) -> Path:
+def build_probe(root: Path, name: str = "ControlledCapture", *fixtures: Path) -> Path:
     src = HERE.parent / "Sources/WeChatConnectorHelper"
-    binary = root / "ControlledCapture"
+    binary = root / name
     subprocess.run([
         "xcrun", "swiftc", "-target", f"{platform.machine()}-apple-macos14.0", "-parse-as-library",
         *(p for p in sorted(src.glob("*.swift")) if p.name != "main.swift"),
-        HERE / "ControlledCapture.swift", "-o", binary,
+        *fixtures, HERE / f"{name}.swift", "-o", binary,
     ], check=True)
     return binary
 

@@ -36,6 +36,7 @@ final class NativeWeChatOCRSensor {
 
     enum SurfaceCaptureOutcome {
         case produced(label: String, events: [[String: Any]], commit: () -> Void)
+        case held(HeaderMiss, commit: () -> Void)
         case alreadyCaptured
         case noCandidates, noHeader(HeaderMiss), noBody
     }
@@ -75,6 +76,14 @@ final class NativeWeChatOCRSensor {
 
     private(set) var epoch: UInt64 = 0
     var continuity = SamplingContinuity()
+    var chatHistory: ChatHistory?
+    var uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+
+    // Called with stateLock held. Title continuity cannot outlive sampling.
+    func endChat() {
+        continuity.interrupt()
+        chatHistory = nil
+    }
     private var lastWindow: UInt32?
     private var lastPolicy: ChatAmbientPolicy?
     private var lastSample: TimeInterval?
@@ -88,7 +97,7 @@ final class NativeWeChatOCRSensor {
             lastWindow = nil
             lastSample = nil
             lastPolicy = nil
-            continuity.interrupt()
+            endChat()
             lastFrameHashes.removeAll()
             activeArticleByWindow.removeAll()
             seenArticleTexts.removeAll()
@@ -113,7 +122,8 @@ final class NativeWeChatOCRSensor {
             inFlight = false
             inFlightStartedAt = nil
             activeCaptureID = nil
-            continuity.interrupt()
+            endChat()
+            lastFrameHashes.removeAll()
             let t = activeCaptureTask
             activeCaptureTask = nil
             return (true, t)
@@ -275,7 +285,11 @@ final class NativeWeChatOCRSensor {
     }
 
     private func runCapturePass(policy: ChatAmbientPolicy, force: Bool, window: UInt32, generation: UInt64) async {
-        let stillPermitted = { [self] in permitted(policy, window: window, generation: generation) }
+        let controls = ChatControlStamp(in: engine.dataDir)
+        let stillPermitted = { [self] in
+            permitted(policy, window: window, generation: generation) &&
+                ChatControlStamp(in: engine.dataDir) == controls
+        }
         var accepted = false
         defer { if !accepted { interrupt(onlyIfCurrent: generation) } }
         let timeoutSec = captureTimeoutSeconds
@@ -335,6 +349,16 @@ final class NativeWeChatOCRSensor {
         let hash = computeFrameHash(cgImage: image, paneLeft: left, heightRatio: 1 - floor)
         let frame = hash.isEmpty ? "" : surface.rawValue + "|" + EngineManager.sha256Prefix(title) + "|" + hash
         if !force, !frame.isEmpty, getFrameHash(for: window) == frame {
+            // The pane digest deliberately excludes the sidebar. A selection
+            // change can precede the body repaint, including A → B → A.
+            if surface == .chat, let scope = stateLock.withLock({ chatHistory?.scope }) {
+                let proof = ChatWindowProof(image, window: window, paneLeft: left, inputFloor: floor,
+                                            nativeTitle: generic ? nil : title)
+                if scope.window != proof || scope.policy != policy || scope.day != utcDayString() ||
+                    scope.controls != ChatControlStamp(in: engine.dataDir) {
+                    return (frame, .noCandidates)
+                }
+            }
             return (frame, .alreadyCaptured)
         }
         let outcome = try routeCapturedImage(image, surface: surface, windowTitle: title, genericTitle: generic,
@@ -353,8 +377,21 @@ final class NativeWeChatOCRSensor {
             return stateLock.withLock {
                 guard epoch == generation else { return nil }
                 engine.health?.recordRead(.unchanged)
-                continuity.observeUnchanged(now: ProcessInfo.processInfo.systemUptime)
+                let now = uptime()
+                continuity.observeUnchanged(now: now)
+                chatHistory?.heartbeat(at: now)
                 if !frame.isEmpty { lastFrameHashes[window] = frame }
+                return 0
+            }
+        case .held(let miss, let commit):
+            return stateLock.withLock {
+                guard epoch == generation else { return nil }
+                engine.health?.recordRead(.headerMiss(miss))
+                // A restored title may redraw exactly the last acknowledged frame.
+                // It must be read again before pending text can leave memory.
+                lastFrameHashes.removeValue(forKey: window)
+                commit()
+                engine.health?.recordTitleHold()
                 return 0
             }
         case .noCandidates:

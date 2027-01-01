@@ -13,7 +13,7 @@ extension NativeWeChatOCRSensor {
         case .produced(let label, let events, let commit):
             stateLock.withLock { commit() }
             return (label, events)
-        case .alreadyCaptured, .noCandidates, .noBody, .noHeader:
+        case .alreadyCaptured, .noCandidates, .noBody, .noHeader, .held:
             return nil
         }
     }
@@ -29,7 +29,7 @@ extension NativeWeChatOCRSensor {
         case .produced(let label, let events, let commit):
             stateLock.withLock { commit() }
             return (label, events)
-        case .alreadyCaptured, .noCandidates, .noBody, .noHeader:
+        case .alreadyCaptured, .noCandidates, .noBody, .noHeader, .held:
             return nil
         }
     }
@@ -64,7 +64,7 @@ extension NativeWeChatOCRSensor {
         case .produced(let label, let events, let commit):
             stateLock.withLock { commit() }
             return (label, events)
-        case .alreadyCaptured, .noCandidates, .noBody, .noHeader:
+        case .alreadyCaptured, .noCandidates, .noBody, .noHeader, .held:
             return nil
         }
     }

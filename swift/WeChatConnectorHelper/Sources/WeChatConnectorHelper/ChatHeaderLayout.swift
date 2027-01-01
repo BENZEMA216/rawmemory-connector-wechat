@@ -26,7 +26,7 @@ extension NativeWeChatOCRSensor {
 
     /// The capture is always requested at 2x. The title stays the same height in points even when
     /// a window is stretched across the display. A missing divider leaves an untrusted gap.
-    private func headerBounds(_ image: CGImage, paneLeft: Double) -> (titleEnd: Int, bodyStart: Int) {
+    func headerBounds(_ image: CGImage, paneLeft: Double) -> (titleEnd: Int, bodyStart: Int) {
         let fallback = (112, 136)
         let width = 160, height = min(196, image.height)
         guard image.height >= 320, image.width >= 320, height >= 150,

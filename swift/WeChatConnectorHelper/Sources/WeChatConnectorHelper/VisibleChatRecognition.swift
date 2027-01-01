@@ -5,6 +5,13 @@ extension NativeWeChatOCRSensor {
     func recognizeChat(_ image: CGImage, paneLeft: Double, inputFloor: Double, window: UInt32,
                        windowTitle: String?, policy: ChatAmbientPolicy,
                        header: ChatHeader? = nil) throws -> (String, [[String: Any]])? {
+        try readChat(image, paneLeft: paneLeft, inputFloor: inputFloor, window: window,
+                     windowTitle: windowTitle, policy: policy, header: header)?.batch
+    }
+
+    func readChat(_ image: CGImage, paneLeft: Double, inputFloor: Double, window: UInt32,
+                  windowTitle: String?, policy: ChatAmbientPolicy, header: ChatHeader?,
+                  pendingEpisode: String? = nil) throws -> VisibleChat? {
         guard policy.ambientOcrEnabled, !isPaused(),
               let header = try header ?? readChatHeader(image, paneLeft: paneLeft),
               header.bodyTop > inputFloor else { return nil }
@@ -24,10 +31,11 @@ extension NativeWeChatOCRSensor {
         let (original, rgba) = try runVisionOCRWithBuffer(on: image, probeGreen: true, region: area)
         var obs = original
         if obs.isEmpty, let rgba { obs = try retryWideBody(rgba) }
-        return buildEvents(observations: obs, paneLeft: paneLeft, overrideTitle: rawTitle, policy: policy,
+        return visibleChat(observations: obs, paneLeft: paneLeft, overrideTitle: rawTitle, policy: policy,
                            window: window, inputFloor: inputFloor, headerBottom: header.bodyTop,
                            rgba: rgba, groupHint: groupHint,
-                           unconfirmedSeparator: header.inferredSeparator && cleanWindowTitle == nil)
+                           unconfirmedSeparator: header.inferredSeparator && cleanWindowTitle == nil,
+                           pendingEpisode: pendingEpisode)
     }
 
     /// Vision can downsample 5K/6K windows until even a sharp label vanishes. On
@@ -164,6 +172,17 @@ extension NativeWeChatOCRSensor {
         groupHint: Bool = false,
         unconfirmedSeparator: Bool = false
     ) -> (String, [[String: Any]])? {
+        visibleChat(observations: observations, paneLeft: paneLeft, overrideTitle: overrideTitle,
+                    policy: policy, window: window, inputFloor: inputFloor, headerBottom: headerBottom,
+                    rgba: rgba, groupHint: groupHint, unconfirmedSeparator: unconfirmedSeparator,
+                    pendingEpisode: nil)?.batch
+    }
+
+    private func visibleChat(
+        observations: [ObsItem], paneLeft: Double, overrideTitle: String?, policy: ChatAmbientPolicy,
+        window: UInt32, inputFloor: Double, headerBottom: Double, rgba: RGBABuffer?,
+        groupHint: Bool, unconfirmedSeparator: Bool, pendingEpisode: String?
+    ) -> VisibleChat? {
         let paneWidth = max(0.2, 1.0 - paneLeft)
         var headerObs: [ObsItem] = []
         var rawBodyObs: [ObsItem] = []
@@ -202,7 +221,7 @@ extension NativeWeChatOCRSensor {
               policy.isTitleAllowedForOCR(rawTitle, sid: resolved.sid) else { return nil }
         let normName = resolved.name
         let sid = resolved.sid
-        engine.rememberKnownSession(sid: sid, name: resolved.policyName)
+        if pendingEpisode == nil { engine.rememberKnownSession(sid: sid, name: resolved.policyName) }
         let groupFromTitle = groupHint || ChatAmbientPolicy.chatTitle(rawTitle).hasCount
         let (requested, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: resolved.policyName,
                                                       observedTitle: rawTitle)
@@ -240,15 +259,40 @@ extension NativeWeChatOCRSensor {
             }
         }
 
+        var avatars: [AvatarSample] = []
         // Filter text read inside left peer avatars or right self avatars before horizontal line merging.
         if let rgba {
             let obsSurfaces: [LineSurface] = chatObs.map { ob in
                 Self.classifyLineSurface(box: CGRect(x: ob.x, y: ob.y, width: ob.w, height: ob.h), isGreen: ob.isGreen, rgba: rgba)
             }
+            // A tile can look like a large one-letter nickname on a light canvas.
+            // Verify the actual tile before letting OCR fragments join the label.
+            if groupFromTitle && tier != "redacted" && !unconfirmedSeparator {
+                for i in chatObs.indices.lazy.filter({ obsSurfaces[$0].isPeerBubble }).prefix(24) {
+                    let ob = chatObs[i]
+                    let box = CGRect(x: ob.x, y: ob.y, width: ob.w, height: ob.h)
+                    if let sample = Self.peerAvatarSample(in: rgba, paneLeft: paneLeft, firstLine: box) {
+                        avatars.append(sample)
+                    }
+                }
+            }
+            var labelRetries = 3
             var filtered: [ObsItem] = []
             filtered.reserveCapacity(chatObs.count)
             for (idx, ob) in chatObs.enumerated() {
                 let obBox = CGRect(x: ob.x, y: ob.y, width: ob.w, height: ob.h)
+                if let sample = avatars.first(where: {
+                    let overlap = $0.bounds.intersection(obBox)
+                    return !overlap.isEmpty && overlap.height >= 0.5 * ob.h
+                        && overlap.width >= 0.5 * min($0.bounds.width, ob.w)
+                }) {
+                    // Vision can return one long line joining avatar art and
+                    // the name. Never split the string by guessing its prefix.
+                    if !ob.isGreen, let name = readBesideAvatar(obBox, sample, rgba, &labelRetries) {
+                        filtered.append(name)
+                    }
+                    continue
+                }
                 if rgba.isLeftGreenAvatarTile(fullBox: obBox) { continue }
                 let relLeft = (ob.x - paneLeft) / paneWidth
                 let relRight = (ob.x + ob.w - paneLeft) / paneWidth
@@ -519,6 +563,8 @@ extension NativeWeChatOCRSensor {
             var side: String
             var senderLabel: String?
             var lines: [String]
+            let firstBox: CGRect
+            let mayTrack: Bool
             var yBottom: Double
             var lastBox: CGRect
             var firstRelLeft: Double
@@ -555,6 +601,8 @@ extension NativeWeChatOCRSensor {
                     side: recallSide,
                     senderLabel: actor == "self" ? nil : actor,
                     lines: [ln.text],
+                    firstBox: entry.box,
+                    mayTrack: false,
                     yBottom: ln.y,
                     lastBox: entry.box,
                     firstRelLeft: entry.relLeft,
@@ -733,11 +781,14 @@ extension NativeWeChatOCRSensor {
                     } else {
                         senderLbl = nil
                     }
+                    let mayTrack = pendingSender != .anonymousPeer && (surface.isPeerBubble || isSelfGreen)
                     pendingSender = .none
                     bubbles.append(Bubble(
                         side: effectiveSide,
                         senderLabel: senderLbl,
                         lines: [ln.text],
+                        firstBox: entry.box,
+                        mayTrack: mayTrack,
                         yBottom: ln.y,
                         lastBox: entry.box,
                         firstRelLeft: entry.relLeft,
@@ -762,19 +813,17 @@ extension NativeWeChatOCRSensor {
         }
 
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
-        let df = DateFormatter()
-        df.dateFormat = "yyyyMMdd"
-        df.timeZone = TimeZone(secondsFromGMT: 0)
-        let dayStr = df.string(from: Date())
-        let sample = stateLock.withLock {
-            continuity.token(window: window, sid: sid, now: ProcessInfo.processInfo.systemUptime)
+        let dayStr = utcDayString()
+        // A missing title may not create a session, an episode, or a delivery.
+        let episodeID = pendingEpisode ?? stateLock.withLock {
+            let sample = continuity.token(window: window, sid: sid, now: ProcessInfo.processInfo.systemUptime)
+            return "ep_chat_" + EngineManager.sha256Prefix("wechat:\(sid):\(dayStr):\(sample)", length: 14)
         }
-        let epHash = EngineManager.sha256Prefix("wechat:\(sid):\(dayStr):\(sample)", length: 14)
         let threadID = "wx_thr_\(sid)_\(dayStr)"
         var occurrences: [String: Int] = [:]
         let devID = EngineManager.defaultDeviceID()
 
-        var events: [[String: Any]] = []
+        var messages: [VisibleChat.Row] = []
         var prevSourceID: String? = nil
         for (idx, b) in bubbles.enumerated() {
             let body = b.lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -782,11 +831,11 @@ extension NativeWeChatOCRSensor {
                   !WeChatText.containsAccessCode(body) else { continue }
             let actor = b.side == "self" ? "self"
                 : WeChatText.incomingActor(b.recallActor ?? b.senderLabel ?? (isGroup ? "peer" : normName))
-            let sender = isGroup && b.side != "self" ? "|\(actor)" : ""
-            let key = "wx_vis|\(sid)|\(dayStr)|\(b.side)|\(EngineManager.normalizeMessageForDedup(body))\(sender)"
+            let key = VisibleChat.seed(sid: sid, day: dayStr, side: b.side, body: body,
+                                       sender: isGroup && b.side != "self" ? actor : nil)
             let occurrence = occurrences[key, default: 0]
             occurrences[key] = occurrence + 1
-            let fp = EngineManager.sha256Prefix(occurrence == 0 ? key : "\(key)|#\(occurrence)", length: 20)
+            let fp = VisibleChat.fingerprint(key, ordinal: occurrence)
             let sourceID = "wechat:\(sid):ocr:\(fp)"
             let tStart = nowMs + Int64(idx + 1)
             let evTitle = "\(normName) · \(actor)"
@@ -844,7 +893,7 @@ extension NativeWeChatOCRSensor {
                 "t_end": tStart,
                 "actor": actor,
                 "device_id": devID,
-                "episode_id": "ep_chat_\(epHash)",
+                "episode_id": episodeID,
                 "content": content,
                 "context": ctx,
                 "provenance": [
@@ -860,10 +909,14 @@ extension NativeWeChatOCRSensor {
                 ],
             ]
             if let p = proj { ev["project"] = p }
-            events.append(ev)
+            let plain = b.mayTrack && !b.hasQuotePill && content["url"] == nil &&
+                ctx["is_reply"] == nil && ctx["attachments"] == nil && !b.recalled
+            let avatar = plain && b.side == "peer" ? avatars.first { $0.line == b.firstBox }?.value : nil
+            messages.append(VisibleChat.Row(event: ev, firstBox: b.firstBox, plain: plain, avatar: avatar))
             prevSourceID = sourceID
         }
-        return events.isEmpty ? nil : (normName, events)
+        return messages.isEmpty ? nil : VisibleChat(name: normName, sid: sid, episode: episodeID,
+            isGroup: isGroup, tier: tier, messages: messages)
     }
 
     // MARK: - Dedicated Non-Chat Surface Parsers (Moments / Official Account Articles / Favorites / Channels / MiniProgram)

@@ -83,7 +83,7 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
     ) {
         self.dataDir = dataDir
         self.health = DaemonHealthTracker(healthURL: stateDir.appendingPathComponent("daemon_health.json"))
-        self.engine = EngineManager(dataDir: dataDir, baseURL: baseURL, health: health)
+        self.engine = EngineManager(dataDir: dataDir, baseURL: baseURL, health: health, stateDir: stateDir)
         self.workspaceNotificationCenter = workspaceNotificationCenter
         self.distributedNotificationCenter = distributedNotificationCenter
         self.refreshInterval = refreshInterval

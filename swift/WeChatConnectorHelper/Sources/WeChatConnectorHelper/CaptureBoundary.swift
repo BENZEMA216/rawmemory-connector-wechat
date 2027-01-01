@@ -33,13 +33,13 @@ enum CaptureBoundary {
 
     static let maxPauseFileBytes = 64 * 1024
 
-    private enum PauseFileReadResult {
+    enum LocalFile {
         case missing
         case loaded(Data)
         case unsafe
     }
 
-    private static func readPauseFileSafely(at url: URL) -> PauseFileReadResult {
+    static func readSmallFile(at url: URL) -> LocalFile {
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
             return errno == ENOENT ? .missing : .unsafe
@@ -48,7 +48,7 @@ enum CaptureBoundary {
 
         var st = stat()
         guard Darwin.fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
+              (st.st_mode & S_IFMT) == S_IFREG, st.st_nlink == 1,
               st.st_size >= 0,
               st.st_size <= Int64(maxPauseFileBytes)
         else {
@@ -83,7 +83,7 @@ enum CaptureBoundary {
             let paused_until_ms: Int64?
         }
         let url = root.appendingPathComponent("privacy_pause.json")
-        switch readPauseFileSafely(at: url) {
+        switch readSmallFile(at: url) {
         case .missing:
             return false
         case .unsafe:
@@ -317,6 +317,8 @@ final class DaemonHealthTracker: @unchecked Sendable {
         var ocrNoHeader = 0, ocrHeaderTextRejected = 0, ocrNoBody = 0, ocrNoWindow = 0
         var headerMisses: [HeaderMiss: Int] = [:]
         var ocrSelfCandidates = 0, ocrGroupPeerCandidates = 0, ocrGroupSenderUnknown = 0
+        var ocrTitleHeld = 0, ocrTitleRecoveredCandidates = 0
+        var ocrSenderTrackedCandidates = 0, ocrSenderUpdates = 0
         var ocrDuplicate = 0, notifDuplicate = 0
         var ocrReadErrors = 0
         var lastOcrAttemptMs: Int64 = 0
@@ -355,6 +357,10 @@ final class DaemonHealthTracker: @unchecked Sendable {
                 "ocr_self_candidates": ocrSelfCandidates,
                 "ocr_group_peer_candidates": ocrGroupPeerCandidates,
                 "ocr_group_sender_unknown": ocrGroupSenderUnknown,
+                "ocr_title_held": ocrTitleHeld,
+                "ocr_title_recovered_candidates": ocrTitleRecoveredCandidates,
+                "ocr_sender_tracked_candidates": ocrSenderTrackedCandidates,
+                "ocr_sender_updates": ocrSenderUpdates,
                 "ocr_duplicate": ocrDuplicate,
                 "notif_duplicate": notifDuplicate,
                 "ocr_read_errors": ocrReadErrors,
@@ -498,9 +504,11 @@ final class DaemonHealthTracker: @unchecked Sendable {
     }
 
     func recordChatCandidates(_ events: [[String: Any]]) {
-        var own = 0, groupPeers = 0, unknown = 0
+        var own = 0, groupPeers = 0, unknown = 0, recovered = 0, tracked = 0
         for event in events where event["kind"] as? String == "visible_message" {
             guard let context = event["context"] as? [String: Any] else { continue }
+            if context["title_evidence"] as? String == "confirmed_across_gap" { recovered += 1 }
+            if context["sender_evidence"] as? String == "continuous_bubble" { tracked += 1 }
             if context["bubble_side"] as? String == "self" { own += 1 }
             else if context["is_group"] as? Bool == true {
                 groupPeers += 1
@@ -511,7 +519,17 @@ final class DaemonHealthTracker: @unchecked Sendable {
             state.ocrSelfCandidates += own
             state.ocrGroupPeerCandidates += groupPeers
             state.ocrGroupSenderUnknown += unknown
+            state.ocrTitleRecoveredCandidates += recovered
+            state.ocrSenderTrackedCandidates += tracked
         }
+    }
+
+    func recordTitleHold() {
+        lock.withLock { state.ocrTitleHeld += 1 }
+    }
+
+    func recordSenderUpdates(_ count: Int) {
+        lock.withLock { state.ocrSenderUpdates += count }
     }
 
     func recordDuplicate(_ channel: Channel) {

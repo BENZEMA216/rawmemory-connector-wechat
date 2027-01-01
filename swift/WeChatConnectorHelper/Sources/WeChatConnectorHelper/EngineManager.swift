@@ -471,11 +471,13 @@ final class EngineManager: @unchecked Sendable {
     private let knownLock = NSLock()
     private var knownSessionsCache: [(sid: String, name: String)] = []
     private let delivery = DeliveryGate()
+    private var revisions: SenderRevisions
     private let dedupLock = NSLock()
     private var recentMessages: [(sid: String, norm: String, kind: String, ts: TimeInterval)] = []
 
-    init(dataDir: URL, baseURL: URL, health: DaemonHealthTracker? = nil) {
+    init(dataDir: URL, baseURL: URL, health: DaemonHealthTracker? = nil, stateDir: URL? = nil) {
         self.dataDir = dataDir
+        self.revisions = SenderRevisions(stateDir: stateDir ?? dataDir.appendingPathComponent("plugin_state/rawmemory-connector-wechat"))
         self.baseURL = baseURL
         self.health = health
         let cfg = URLSessionConfiguration.ephemeral
@@ -611,13 +613,32 @@ final class EngineManager: @unchecked Sendable {
     private func deliver(_ candidates: [[String: Any]], while permitted: () -> Bool) async -> Int? {
         guard LocalHub.endpoint(baseURL.absoluteString) != nil,
               !CaptureBoundary.paused(in: dataDir), permitted() else { return nil }
-        let events = candidates.filter { event in
+        let fresh = candidates.filter { event in
             guard let message = MessageSignature(event) else { return true }
             let duplicate = shouldSkipAsDuplicate(sid: message.key, text: message.text, incomingKind: message.kind)
             if duplicate { health?.recordDuplicate(message.kind == "visible_message" ? .ocr : .notification) }
             return !duplicate
         }
-        guard !events.isEmpty else { return 0 }
+        let plan = revisions.prepare(fresh, controls: ChatControlStamp(in: dataDir))
+        var created = 0
+        if !plan.ordinary.isEmpty {
+            guard let count = await post(plan.ordinary, while: permitted) else { return nil }
+            created = count
+        }
+        if !plan.changes.isEmpty {
+            guard let count = await post(plan.changes, while: permitted, revisionsOnly: true) else { return nil }
+            created += count
+        }
+        guard !plan.unavailable else {
+            health?.recordDeliveryFailure(code: "sender_revision_unavailable")
+            return nil
+        }
+        return created
+    }
+
+    private func post(_ events: [[String: Any]], while permitted: () -> Bool,
+                      revisionsOnly: Bool = false, retry: Bool = true) async -> Int? {
+        guard !Task.isCancelled, !CaptureBoundary.paused(in: dataDir), permitted() else { return nil }
         let url = baseURL.appendingPathComponent("api/v2/events/batch")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -631,6 +652,11 @@ final class EngineManager: @unchecked Sendable {
                 return nil
             }
             guard (200...299).contains(http.statusCode) else {
+                // An unsuccessful pass breaks continuity. Retry only the
+                // exact, reserved local revision once while still permitted.
+                if revisionsOnly && retry && http.statusCode == 503 {
+                    return await post(events, while: permitted, revisionsOnly: true, retry: false)
+                }
                 health?.recordDeliveryFailure(code: "http_\(http.statusCode)")
                 return nil
             }
@@ -643,6 +669,8 @@ final class EngineManager: @unchecked Sendable {
                 return nil
             }
             health?.recordDeliveryOk()
+            revisions.acknowledged(events, newCount: count)
+            if revisionsOnly { health?.recordSenderUpdates(obj["updated"] as? Int ?? 0) }
             for event in events {
                 guard let message = MessageSignature(event) else { continue }
                 recordCapturedMessage(sid: message.key, text: message.text, kind: message.kind)

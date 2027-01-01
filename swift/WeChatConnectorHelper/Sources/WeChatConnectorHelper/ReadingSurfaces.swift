@@ -236,7 +236,7 @@ extension NativeWeChatOCRSensor {
                     guard !obs.contains(where: \.isGreen),
                           let sidebar = Self.detectFavoritesSidebarRight(observations: obs, maxSidebarX: paneLeft)
                     else { return .noCandidates }
-                    stateLock.withLock { continuity.interrupt() }
+                    stateLock.withLock { endChat() }
                     let favLeft = max(paneLeft, sidebar)
                     return prepareFavoriteEvents(
                         observations: obs,
@@ -252,7 +252,7 @@ extension NativeWeChatOCRSensor {
                                       height: header.bodyTop - inputFloor)
                     let obs = try runVisionOCR(on: image, probeGreen: true, region: area)
                     guard Self.articleChrome(in: obs) else { return .noCandidates }
-                    stateLock.withLock { continuity.interrupt() }
+                    stateLock.withLock { endChat() }
                     return prepareArticleEvents(
                         observations: obs,
                         windowTitle: header.label,
@@ -267,7 +267,7 @@ extension NativeWeChatOCRSensor {
                     let hasGreenBubble = obs.contains(where: \.isGreen)
                     if !hasGreenBubble, let sidebarRight = Self.detectFavoritesSidebarRight(observations: obs, maxSidebarX: paneLeft) {
                         guard policy.captureFavoritesEnabled else { return .noCandidates }
-                        stateLock.withLock { continuity.interrupt() }
+                        stateLock.withLock { endChat() }
                         let favLeft = max(paneLeft, sidebarRight)
                         return prepareFavoriteEvents(
                             observations: obs,
@@ -287,7 +287,7 @@ extension NativeWeChatOCRSensor {
                     guard policy.captureFavoritesEnabled else { return .noCandidates }
                     let obs = try runVisionOCR(on: image, probeGreen: true)
                     guard !obs.contains(where: \.isGreen) else { return .noCandidates }
-                    stateLock.withLock { continuity.interrupt() }
+                    stateLock.withLock { endChat() }
                     return prepareFavoriteEvents(
                         observations: obs,
                         windowTitle: windowTitle,
@@ -298,8 +298,13 @@ extension NativeWeChatOCRSensor {
                 }
             }
 
-            guard let header else { return .noHeader(miss ?? .unreadable) }
-            guard let built = try recognizeChat(
+            let proof = ChatWindowProof(image, window: window, paneLeft: paneLeft,
+                                        inputFloor: inputFloor, nativeTitle: genericTitle ? nil : windowTitle)
+            guard let header else {
+                return try holdMissingTitle(image, proof: proof, paneLeft: paneLeft, inputFloor: inputFloor,
+                    policy: policy, miss: miss ?? .unreadable)
+            }
+            guard var built = try readChat(
                 image,
                 paneLeft: paneLeft,
                 inputFloor: inputFloor,
@@ -307,13 +312,12 @@ extension NativeWeChatOCRSensor {
                 windowTitle: genericTitle ? nil : windowTitle,
                 policy: policy,
                 header: header
-            ), !built.1.isEmpty else {
-                return .noBody
-            }
-            return .produced(label: built.0, events: built.1, commit: {})
+            ) else { return .noBody }
+            built.protectUnresolved()
+            return prepareChat(built, proof: proof, policy: policy, header: header)
         }
 
-        stateLock.withLock { continuity.interrupt() }
+        stateLock.withLock { endChat() }
         let obs = try runVisionOCR(on: image, probeGreen: false)
         switch surface {
         case .moments:
