@@ -177,8 +177,10 @@ extension NativeWeChatOCRSensor {
         guard pyEnd - pyStart + 1 >= 4 else { return false }
 
         let xLo = max(0, min(lPx.left, bPx.left))
-        let probeSpan = max(lPx.right, min(bPx.right, xLo + max(48, min(140, (bPx.right - bPx.left) / 2))))
-        let xHi = min(rgba.width - 1, probeSpan)
+        // Peer media and the next bubble start in the same left column. Keep
+        // samples in that column even for a long nickname or a full-width reply.
+        let probeSpan = max(lPx.right, min(bPx.right, xLo + max(48, (bPx.right - bPx.left) / 2)))
+        let xHi = min(rgba.width - 1, xLo + 96, probeSpan)
         guard xHi > xLo else { return false }
 
         let sampleCount = 7

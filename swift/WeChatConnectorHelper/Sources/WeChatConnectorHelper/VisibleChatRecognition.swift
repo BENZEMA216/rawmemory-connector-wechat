@@ -445,6 +445,23 @@ extension NativeWeChatOCRSensor {
             return next
         }
 
+        func standaloneBadge(at index: Int, surface: LineSurface) -> Bool {
+            let line = entries[index]
+            guard Self.groupRoleBadges.contains(line.item.text), let next = followingBubble(at: index),
+                  case .content(_, _, .peerBubble(let messageFill), _) = next.kind else { return false }
+            switch surface {
+            case .canvas, .unknown:
+                return true
+            case .peerBubble(let fill), .quotePill(let fill):
+                // A neutral badge can look like a dark message. It must be a
+                // smaller caption with a different backing from the text below.
+                return abs(fill - messageFill) >= 8 && line.item.h < next.item.h
+                    && line.box.minY - next.box.maxY <= next.item.h * 1.5
+            case .greenSelf:
+                return false
+            }
+        }
+
         // When Vision drops the member count, require two different, smaller names
         // above separate peer bubbles. A lone caption or a short message cannot
         // change chat type. Never use a previous window or alter the session key.
@@ -546,8 +563,7 @@ extension NativeWeChatOCRSensor {
                         onCanvas: onCanvas, puncChars: puncChars
                     )
                     if hasDistinctPeerBubbles {
-                        if Self.groupRoleBadges.contains(ln.text), surface == .canvas || surface == .unknown,
-                           followingBubble(at: i) != nil {
+                        if standaloneBadge(at: i, surface: surface) {
                             pendingSender = .anonymousPeer
                             continue
                         }
