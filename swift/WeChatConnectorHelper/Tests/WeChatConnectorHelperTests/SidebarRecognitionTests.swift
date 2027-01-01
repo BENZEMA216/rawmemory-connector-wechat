@@ -1699,4 +1699,441 @@ final class SidebarRecognitionTests: XCTestCase {
             "1x flat header unclipped first row must be preserved; got \(complete1xReadings)"
         )
     }
+
+    // MARK: - 12. S1: Wide-Timestamp Hard-Clipped Cut Titles Rejected & Unclipped Wide Dates Preserved
+
+    func testWideTimestampHardClippedTitlesRejectedAndUnclippedWideDatesKept() throws {
+        let sensor = makeSensor()
+
+        // 2x narrow sidebar mixing hard-clipped titles against wide timestamps and unclipped wide-date controls
+        let layout2x = LayoutSpec(
+            width: 2400,
+            height: 1600,
+            railWidth: 120,
+            sidebarRight: 640,
+            headerHeight: 136,
+            rowHeight: 160,
+            firstRowTop: 136,
+            avatarLeftOffset: 24,
+            avatarSize: 100,
+            textLeftOffset: 144,
+            rightMargin: 26,
+            scale: 2.0,
+            dark: false,
+            drawHeaderDivider: true,
+            drawRailDivider: true
+        )
+        let rows2x: [SyntheticRowSpec] = [
+            // Hard-clipped cut titles against wide timestamps -> MUST ALL BE REJECTED
+            SyntheticRowSpec(
+                title: "核心研发、跨部门协作委员会",
+                summary: "长日期顿号硬裁切",
+                timeLabel: "2026/12/28",
+                hardClipTitleToTimestamp: true,
+                hardClipExactTitle: true
+            ),
+            SyntheticRowSpec(
+                title: "核心研发、跨部门协作委员会",
+                summary: "十二小时制顿号硬裁切",
+                timeLabel: "上午 10:20",
+                hardClipTitleToTimestamp: true,
+                hardClipExactTitle: true
+            ),
+            SyntheticRowSpec(
+                title: "Core Dev Alpha Release Group",
+                summary: "English spaced wide-date clip",
+                timeLabel: "2026/12/28",
+                hardClipTitleToTimestamp: true,
+                hardClipExactTitle: true
+            ),
+            // Negative controls: unclipped titles with wide timestamps (incl. Chinese 2026/12 dates) -> MUST ALL PASS
+            SyntheticRowSpec(title: "研发、产品组", summary: "完整顿号配长日期", timeLabel: "2026/12/28"),
+            SyntheticRowSpec(title: "研发小组", summary: "中文完整日期对照", timeLabel: "2026年12月28日"),
+            SyntheticRowSpec(title: "产品讨论", summary: "上午时间完整对照", timeLabel: "上午 10:20"),
+            SyntheticRowSpec(title: "Core Dev", summary: "English complete wide-date control", timeLabel: "2026/12/28"),
+        ]
+        let img2x = try renderSidebarWindow(layout: layout2x, rows: rows2x)
+        let readings2x = try NativeWeChatOCRSensor.sidebarReadings(
+            in: img2x,
+            paneLeft: sensor.detectPaneLeft(cgImage: img2x, hasSidebar: true)
+        )
+        XCTAssertEqual(
+            readings2x.map(\.title),
+            ["研发、产品组", "研发小组", "产品讨论", "Core Dev"],
+            "Wide-timestamp hard-clipped titles must be rejected while unclipped wide dates survive; got \(readings2x)"
+        )
+        if readings2x.count == 4 {
+            XCTAssertEqual(readings2x[0].timeLabel, "2026/12/28")
+            XCTAssertEqual(readings2x[1].timeLabel, "2026年12月28日")
+            XCTAssertEqual(readings2x[3].timeLabel, "2026/12/28")
+        }
+
+        // Standard-width 2x sidebar: unclipped dunhao titles with real Chinese 2026/12 dates survive while hard-clipped Chinese-date title rejects
+        let stdRows2x: [SyntheticRowSpec] = [
+            SyntheticRowSpec(
+                title: "核心研发、跨部门协作委员会讨论群组",
+                summary: "中文长日期硬裁切应拒绝",
+                timeLabel: "2026年12月28日",
+                hardClipTitleToTimestamp: true,
+                hardClipExactTitle: true
+            ),
+            SyntheticRowSpec(title: "核心研发、跨部门", summary: "标准宽顿号斜杠日期", timeLabel: "2026/12/28"),
+            SyntheticRowSpec(title: "核心研发、产品", summary: "标准宽顿号中文日期", timeLabel: "2026年12月28日"),
+            SyntheticRowSpec(title: "研发、产品组", summary: "单日斜杠日期对照", timeLabel: "2026/12/5"),
+        ]
+        let stdImg2x = try renderSidebarWindow(layout: .typical2xLight, rows: stdRows2x)
+        let stdReadings2x = try NativeWeChatOCRSensor.sidebarReadings(
+            in: stdImg2x,
+            paneLeft: sensor.detectPaneLeft(cgImage: stdImg2x, hasSidebar: true)
+        )
+        XCTAssertEqual(
+            stdReadings2x.map(\.title),
+            ["核心研发、跨部门", "核心研发、产品", "研发、产品组"],
+            "Standard-width unclipped dunhao titles with Chinese 2026/12 dates must survive; got \(stdReadings2x)"
+        )
+        if stdReadings2x.count == 3 {
+            XCTAssertEqual(stdReadings2x[0].timeLabel, "2026/12/28")
+            XCTAssertEqual(stdReadings2x[1].timeLabel, "2026年12月28日")
+            XCTAssertEqual(stdReadings2x[2].timeLabel, "2026/12/5")
+        }
+
+        // Tight-but-unclipped (22px / 11pt gap) 2x sidebar with 8-char dunhao title + full Chinese date "2026年12月28日"
+        let tightCleanLayout2x = LayoutSpec(
+            width: 2400, height: 900, railWidth: 120, sidebarRight: 736,
+            headerHeight: 136, rowHeight: 160, firstRowTop: 136,
+            avatarLeftOffset: 24, avatarSize: 100, textLeftOffset: 144, rightMargin: 26,
+            scale: 2.0, dark: false, drawHeaderDivider: true, drawRailDivider: true
+        )
+        let tightCleanImg = try renderSidebarWindow(layout: tightCleanLayout2x, rows: [
+            SyntheticRowSpec(title: "核心研发、跨部门", summary: "紧凑无裁切中文日期", timeLabel: "2026年12月28日"),
+        ])
+        let tightCleanReadings = try NativeWeChatOCRSensor.sidebarReadings(
+            in: tightCleanImg,
+            paneLeft: sensor.detectPaneLeft(cgImage: tightCleanImg, hasSidebar: true)
+        )
+        XCTAssertEqual(tightCleanReadings.map(\.title), ["核心研发、跨部门"],
+                       "Unclipped 8-char dunhao title with 11pt gap before 2026年12月28日 must survive; got \(tightCleanReadings)")
+        XCTAssertEqual(tightCleanReadings.first?.timeLabel, "2026年12月28日")
+
+        // 1x scale: wide-timestamp hard-clipped title rejected, unclipped 2026/12 & Chinese date preserved
+        let layout1x = LayoutSpec(
+            width: 1512,
+            height: 700,
+            railWidth: 60,
+            sidebarRight: 359,
+            headerHeight: 68,
+            rowHeight: 80,
+            firstRowTop: 68,
+            avatarLeftOffset: 12,
+            avatarSize: 50,
+            textLeftOffset: 72,
+            rightMargin: 13,
+            scale: 1.0,
+            dark: false,
+            drawHeaderDivider: true,
+            drawRailDivider: true
+        )
+        let rows1x: [SyntheticRowSpec] = [
+            SyntheticRowSpec(
+                title: "核心研发、跨部门协作委员会",
+                summary: "一倍屏长日期硬裁切",
+                timeLabel: "2026/12/28",
+                hardClipTitleToTimestamp: true,
+                hardClipExactTitle: true
+            ),
+            SyntheticRowSpec(title: "研发小组", summary: "一倍屏斜杠日期保留", timeLabel: "2026/12/28"),
+            SyntheticRowSpec(title: "产品组", summary: "一倍屏中文日期保留", timeLabel: "2026年12月28日"),
+        ]
+        let img1x = try renderSidebarWindow(layout: layout1x, rows: rows1x)
+        let readings1x = try NativeWeChatOCRSensor.sidebarReadings(
+            in: img1x,
+            paneLeft: Double(layout1x.sidebarRight + 2) / Double(layout1x.width)
+        )
+        XCTAssertEqual(
+            readings1x.map(\.title),
+            ["研发小组", "产品组"],
+            "1x wide-timestamp clip must be rejected while unclipped 1x 2026/12 dates survive; got \(readings1x)"
+        )
+    }
+
+    // MARK: - 13. S2: 9-Grid Red Corner Tile + Protruding Mute Dot Never Hallucinates Unread
+
+    func testNineGridRedCornerWithMuteDotNeverHallucinatesUnreadOn2xAnd1x() throws {
+        let sensor = makeSensor()
+        let red = NSColor(red: 230 / 255.0, green: 45 / 255.0, blue: 45 / 255.0, alpha: 1)
+
+        func drawNineGrid(
+            cg: CGContext, h: CGFloat, layout: LayoutSpec, rowIndex: Int,
+            topRightColor: NSColor, digit: String, addMuteDot: Bool
+        ) {
+            let s = layout.scale
+            let listLeft = CGFloat(layout.railWidth)
+            let rTop = CGFloat(layout.firstRowTop + rowIndex * layout.rowHeight)
+            let ax = listLeft + CGFloat(layout.avatarLeftOffset)
+            let ay = rTop + CGFloat(layout.rowHeight - layout.avatarSize) * 0.5
+            let aSize = CGFloat(layout.avatarSize)
+            fillRoundedTop(cg, canvasHeight: h, x: ax, top: ay, width: aSize, height: aSize, radius: 5 * s, color: NSColor(white: 0.88, alpha: 1))
+            let pad = 2 * s, gap = 2 * s
+            let cell = (aSize - pad * 2 - gap * 2) / 3.0
+            for gy in 0..<3 {
+                for gx in 0..<3 {
+                    let c = (gx == 2 && gy == 0) ? topRightColor : NSColor.systemTeal
+                    fillTop(cg, canvasHeight: h, x: ax + pad + CGFloat(gx) * (cell + gap), top: ay + pad + CGFloat(gy) * (cell + gap), width: cell, height: cell, color: c)
+                }
+            }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: false)
+            _ = drawTextTop(digit, canvasHeight: h, x: ax + pad + 2 * (cell + gap) + 3 * s, top: ay + pad + 1 * s, size: 11 * s, weight: .bold, color: .white)
+            NSGraphicsContext.restoreGraphicsState()
+            if addMuteDot {
+                let d = 8 * s
+                fillRoundedTop(cg, canvasHeight: h, x: ax + aSize - d * 0.5, top: ay - d * 0.5, width: d, height: d, radius: d * 0.5, color: red)
+            }
+        }
+
+        // 2x: 9-grid red corner + mute dot vs teal corner + mute dot vs real protruding numbered badges
+        let rows2x: [SyntheticRowSpec] = [
+            SyntheticRowSpec(title: "九宫格红角免打扰", summary: "红角配红点不应报数字", timeLabel: "14:32"),
+            SyntheticRowSpec(title: "九宫格青角对照", summary: "青角配红点对照零未读", timeLabel: "14:30"),
+            SyntheticRowSpec(title: "真实数字五", summary: "真实角标五条未读", timeLabel: "14:25", badge: .count("5")),
+            SyntheticRowSpec(title: "真实数字多", summary: "真实角标九十九加", timeLabel: "14:20", badge: .count("99+")),
+        ]
+        let img2x = try renderSidebarWindow(layout: .typical2xLight, rows: rows2x) { cg, h, spec in
+            drawNineGrid(cg: cg, h: h, layout: spec, rowIndex: 0, topRightColor: red, digit: "5", addMuteDot: true)
+            drawNineGrid(cg: cg, h: h, layout: spec, rowIndex: 1, topRightColor: .systemTeal, digit: "5", addMuteDot: true)
+        }
+        let readings2x = try NativeWeChatOCRSensor.sidebarReadings(
+            in: img2x,
+            paneLeft: sensor.detectPaneLeft(cgImage: img2x, hasSidebar: true)
+        )
+        XCTAssertEqual(readings2x.count, 4, "Expected 4 rows; got \(readings2x)")
+        if readings2x.count == 4 {
+            XCTAssertNil(readings2x[0].unread, "2x 9-grid red corner + mute dot must not hallucinate unread")
+            XCTAssertNil(readings2x[1].unread)
+            XCTAssertEqual(readings2x[2].unread, 5)
+            XCTAssertEqual(readings2x[3].unread, 99)
+        }
+
+        // 1x: 9-grid red corner + mute dot vs real protruding badge
+        let rows1x: [SyntheticRowSpec] = [
+            SyntheticRowSpec(title: "一倍红角免打扰", summary: "一倍屏红角红点零未读", timeLabel: "11:20"),
+            SyntheticRowSpec(title: "一倍真实未读", summary: "一倍屏真实角标六", timeLabel: "11:15", badge: .count("6")),
+        ]
+        let img1x = try renderSidebarWindow(layout: .typical1xLight, rows: rows1x) { cg, h, spec in
+            drawNineGrid(cg: cg, h: h, layout: spec, rowIndex: 0, topRightColor: red, digit: "6", addMuteDot: true)
+        }
+        let readings1x = try NativeWeChatOCRSensor.sidebarReadings(
+            in: img1x,
+            paneLeft: Double(LayoutSpec.typical1xLight.sidebarRight + 2) / Double(LayoutSpec.typical1xLight.width)
+        )
+        XCTAssertEqual(readings1x.count, 2, "Expected 2 rows at 1x; got \(readings1x)")
+        if readings1x.count == 2 {
+            XCTAssertNil(readings1x[0].unread, "1x 9-grid red corner + mute dot must not hallucinate unread")
+            XCTAssertEqual(readings1x[1].unread, 6)
+        }
+    }
+
+    // MARK: - 14. S3: Flat-Header Half-Clipped Title With Unclipped Avatar Rejected on 2x and 1x
+
+    func testFlatHeaderHalfClippedTitleWithUnclippedAvatarRejectedOn2xAnd1x() throws {
+        let sensor = makeSensor()
+
+        func renderCompactFlatHeader(
+            w: Int, h: Int, railW: Int, sidebarR: Int, headerH: Int, firstTop: Int, scale: CGFloat,
+            titles: [String]
+        ) throws -> CGImage {
+            let cg = try XCTUnwrap(CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            let wf = CGFloat(w), hf = CGFloat(h)
+            let sideC = NSColor(white: 247 / 255.0, alpha: 1)
+            let railC = NSColor(white: 234 / 255.0, alpha: 1)
+            let bodyC = NSColor(white: 243 / 255.0, alpha: 1)
+            let divC = NSColor(white: 222 / 255.0, alpha: 1)
+            let searchC = NSColor(white: 232 / 255.0, alpha: 1)
+
+            fillTop(cg, canvasHeight: hf, x: 0, top: 0, width: wf, height: hf, color: bodyC)
+            fillTop(cg, canvasHeight: hf, x: 0, top: 0, width: CGFloat(sidebarR), height: hf, color: sideC)
+            fillTop(cg, canvasHeight: hf, x: 0, top: 0, width: CGFloat(railW), height: hf, color: railC)
+            fillTop(cg, canvasHeight: hf, x: CGFloat(railW) - scale * 0.5, top: 0, width: max(1, scale), height: hf, color: divC)
+            fillTop(cg, canvasHeight: hf, x: CGFloat(sidebarR), top: 0, width: max(1, scale), height: hf, color: divC)
+
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: false)
+
+            let rowH = 64 * scale
+            let aSize = 40 * scale
+            let aOffY = 12 * scale
+            let textX = CGFloat(railW) + 62 * scale
+            let rightEdge = CGFloat(sidebarR) - 13 * scale
+            for (idx, title) in titles.enumerated() {
+                let rTop = CGFloat(firstTop) + CGFloat(idx) * rowH
+                fillRoundedTop(cg, canvasHeight: hf, x: CGFloat(railW) + 12 * scale, top: rTop + aOffY, width: aSize, height: aSize, radius: 5 * scale, color: .systemBlue)
+                _ = drawTextTop(title, canvasHeight: hf, x: textX, top: rTop + 5 * scale, size: 15 * scale, weight: .medium, color: NSColor(white: 0.1, alpha: 1))
+                let timeStr = "16:0\(idx)"
+                let tAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: max(12.0, 11.0 * scale)), .foregroundColor: NSColor(white: 0.58, alpha: 1)]
+                let tSz = (timeStr as NSString).size(withAttributes: tAttrs)
+                (timeStr as NSString).draw(at: NSPoint(x: rightEdge - tSz.width, y: hf - (rTop + 11 * scale) - tSz.height), withAttributes: tAttrs)
+                _ = drawTextTop("第\(idx + 1)行完整摘要", canvasHeight: hf, x: textX, top: rTop + 36 * scale, size: max(13.0, 12.0 * scale), color: NSColor(white: 0.52, alpha: 1))
+            }
+
+            // Flat search header mask (NO divider hairline)
+            let listL = CGFloat(railW), listW = CGFloat(sidebarR - railW)
+            fillTop(cg, canvasHeight: hf, x: listL, top: 0, width: listW, height: CGFloat(headerH), color: sideC)
+            fillRoundedTop(cg, canvasHeight: hf, x: listL + 12 * scale, top: CGFloat(headerH) * 0.34, width: listW - 60 * scale, height: 26 * scale, radius: 5 * scale, color: searchC)
+            return try XCTUnwrap(cg.makeImage())
+        }
+
+        // 2x clipped (firstTop=112 under 136px flat header -> avatar 136..216 unclipped, title top sliced 14px!)
+        let clipped2x = try renderCompactFlatHeader(
+            w: 2400, h: 900, railW: 120, sidebarR: 718, headerH: 136, firstTop: 112, scale: 2.0,
+            titles: ["白玉兰研发群", "正常第二行", "正常第三行"]
+        )
+        let clippedReadings2x = try NativeWeChatOCRSensor.sidebarReadings(
+            in: clipped2x, paneLeft: sensor.detectPaneLeft(cgImage: clipped2x, hasSidebar: true)
+        )
+        XCTAssertEqual(clippedReadings2x.map(\.title), ["正常第二行", "正常第三行"],
+                       "2x flat-header half-clipped title must be rejected; got \(clippedReadings2x)")
+
+        // 2x negative control: identical compact flat-header layout unclipped (firstTop=136) -> all 3 preserved
+        let unclipped2x = try renderCompactFlatHeader(
+            w: 2400, h: 900, railW: 120, sidebarR: 718, headerH: 136, firstTop: 136, scale: 2.0,
+            titles: ["白玉兰研发群", "正常第二行", "正常第三行"]
+        )
+        let unclippedReadings2x = try NativeWeChatOCRSensor.sidebarReadings(
+            in: unclipped2x, paneLeft: sensor.detectPaneLeft(cgImage: unclipped2x, hasSidebar: true)
+        )
+        XCTAssertEqual(unclippedReadings2x.map(\.title), ["白玉兰研发群", "正常第二行", "正常第三行"],
+                       "Unclipped compact flat-header rows must be preserved; got \(unclippedReadings2x)")
+
+        // 2x negative control: unclipped lowercase ASCII first row + CJK second row under flat header -> both preserved
+        let lower2x = try renderCompactFlatHeader(
+            w: 2400, h: 900, railW: 120, sidebarR: 718, headerH: 136, firstTop: 136, scale: 2.0,
+            titles: ["dev", "正常第二行"]
+        )
+        let lowerReadings2x = try NativeWeChatOCRSensor.sidebarReadings(
+            in: lower2x, paneLeft: sensor.detectPaneLeft(cgImage: lower2x, hasSidebar: true)
+        )
+        XCTAssertEqual(lowerReadings2x.map(\.title), ["dev", "正常第二行"],
+                       "Unclipped lowercase ASCII first row must not be dropped; got \(lowerReadings2x)")
+
+        // 2x single clipped row under flat header -> rejected
+        let singleClip2x = try renderCompactFlatHeader(
+            w: 2400, h: 900, railW: 120, sidebarR: 718, headerH: 136, firstTop: 112, scale: 2.0,
+            titles: ["白玉兰研发群"]
+        )
+        XCTAssertTrue(
+            try NativeWeChatOCRSensor.sidebarReadings(
+                in: singleClip2x, paneLeft: sensor.detectPaneLeft(cgImage: singleClip2x, hasSidebar: true)
+            ).isEmpty,
+            "Single half-clipped compact row under flat header must be rejected"
+        )
+
+        // 1x compact flat header: clipped first row (firstTop=56 under 68px header) rejected, unclipped (firstTop=68) preserved
+        let clipped1x = try renderCompactFlatHeader(
+            w: 1512, h: 600, railW: 60, sidebarR: 359, headerH: 68, firstTop: 56, scale: 1.0,
+            titles: ["白玉兰研发群", "一倍正常二", "一倍正常三"]
+        )
+        let clippedReadings1x = try NativeWeChatOCRSensor.sidebarReadings(in: clipped1x, paneLeft: 361.0 / 1512.0)
+        XCTAssertEqual(clippedReadings1x.map(\.title), ["一倍正常二", "一倍正常三"],
+                       "1x flat-header half-clipped title must be rejected; got \(clippedReadings1x)")
+
+        let unclipped1x = try renderCompactFlatHeader(
+            w: 1512, h: 600, railW: 60, sidebarR: 359, headerH: 68, firstTop: 68, scale: 1.0,
+            titles: ["白玉兰研发群", "一倍正常二"]
+        )
+        let unclippedReadings1x = try NativeWeChatOCRSensor.sidebarReadings(in: unclipped1x, paneLeft: 361.0 / 1512.0)
+        XCTAssertEqual(unclippedReadings1x.map(\.title), ["白玉兰研发群", "一倍正常二"],
+                       "1x unclipped compact flat-header rows must be preserved; got \(unclippedReadings1x)")
+    }
+
+    // MARK: - 15. S4: All-Pinned Dark & Light Sidebars Skip Unfocused Gray Selection Without Generic Drops
+
+    func testAllPinnedDarkAndLightSidebarsSkipUnfocusedSelectedWithoutGenericDrops() throws {
+        let sensor = makeSensor()
+        let darkSelGray = NSColor(white: 58 / 255.0, alpha: 1) // #3A3A3A
+        let lightSelGray = NSColor(white: 217 / 255.0, alpha: 1) // #D9D9D9
+
+        // A. 2x all-pinned dark sidebar (#2B2B2B) with 1 unfocused gray selected row (#3A3A3A)
+        let allPinnedDarkWithSel: [SyntheticRowSpec] = [
+            SyntheticRowSpec(title: "暗色灰选行", summary: "全置顶暗色灰选应跳过", timeLabel: "22:35", selected: true, selectedColor: darkSelGray),
+            SyntheticRowSpec(title: "暗置顶一", summary: "置顶摘要一", timeLabel: "22:34", pinned: true),
+            SyntheticRowSpec(title: "暗置顶二", summary: "置顶摘要二", timeLabel: "22:33", pinned: true),
+            SyntheticRowSpec(title: "暗置顶三", summary: "置顶摘要三", timeLabel: "22:32", pinned: true),
+            SyntheticRowSpec(title: "暗置顶四", summary: "置顶摘要四", timeLabel: "22:31", pinned: true),
+            SyntheticRowSpec(title: "暗置顶五", summary: "置顶摘要五", timeLabel: "22:30", pinned: true),
+        ]
+        let darkAllPinnedSelImg = try renderSidebarWindow(layout: .typical2xDark, rows: allPinnedDarkWithSel)
+        let darkAllPinnedSelTitles = try NativeWeChatOCRSensor.sidebarReadings(
+            in: darkAllPinnedSelImg,
+            paneLeft: sensor.detectPaneLeft(cgImage: darkAllPinnedSelImg, hasSidebar: true)
+        ).map(\.title)
+        XCTAssertEqual(darkAllPinnedSelTitles, ["暗置顶一", "暗置顶二", "暗置顶三", "暗置顶四", "暗置顶五"],
+                       "All-pinned dark sidebar must skip unfocused gray selected row and keep all pinned rows; got \(darkAllPinnedSelTitles)")
+
+        // B. Negative control: all-pinned dark sidebar with NO selected row keeps all pinned rows
+        let allPinnedDarkNoSel = Array(allPinnedDarkWithSel.dropFirst())
+        let darkAllPinnedCleanImg = try renderSidebarWindow(layout: .typical2xDark, rows: allPinnedDarkNoSel)
+        let darkAllPinnedCleanTitles = try NativeWeChatOCRSensor.sidebarReadings(
+            in: darkAllPinnedCleanImg,
+            paneLeft: sensor.detectPaneLeft(cgImage: darkAllPinnedCleanImg, hasSidebar: true)
+        ).map(\.title)
+        XCTAssertEqual(darkAllPinnedCleanTitles, ["暗置顶一", "暗置顶二", "暗置顶三", "暗置顶四", "暗置顶五"],
+                       "All-pinned dark sidebar without selection must keep all pinned rows; got \(darkAllPinnedCleanTitles)")
+
+        // C. 2x all-pinned light sidebar (#EDEDED) with 1 unfocused light-gray selected row (#D9D9D9)
+        let allPinnedLightWithSel: [SyntheticRowSpec] = [
+            SyntheticRowSpec(title: "浅色灰选行", summary: "全置顶浅色灰选应跳过", timeLabel: "15:35", selected: true, selectedColor: lightSelGray),
+            SyntheticRowSpec(title: "浅置顶一", summary: "浅色置顶一", timeLabel: "15:34", pinned: true),
+            SyntheticRowSpec(title: "浅置顶二", summary: "浅色置顶二", timeLabel: "15:33", pinned: true),
+            SyntheticRowSpec(title: "浅置顶三", summary: "浅色置顶三", timeLabel: "15:32", pinned: true),
+            SyntheticRowSpec(title: "浅置顶四", summary: "浅色置顶四", timeLabel: "15:31", pinned: true),
+        ]
+        let lightAllPinnedSelImg = try renderSidebarWindow(layout: .typical2xLight, rows: allPinnedLightWithSel)
+        let lightAllPinnedSelTitles = try NativeWeChatOCRSensor.sidebarReadings(
+            in: lightAllPinnedSelImg,
+            paneLeft: sensor.detectPaneLeft(cgImage: lightAllPinnedSelImg, hasSidebar: true)
+        ).map(\.title)
+        XCTAssertEqual(lightAllPinnedSelTitles, ["浅置顶一", "浅置顶二", "浅置顶三", "浅置顶四"],
+                       "All-pinned light sidebar must skip unfocused gray selected row and keep all pinned rows; got \(lightAllPinnedSelTitles)")
+
+        // D. Negative control: dim dark theme (#181818 canvas + #222222 pinned) keeps all rows
+        let dimDarkImg = try renderSidebarWindow(
+            layout: .typical2xDark,
+            rows: [
+                SyntheticRowSpec(title: "超暗置顶", summary: "低亮度深色置顶", timeLabel: "23:10", pinned: true),
+                SyntheticRowSpec(title: "超暗常规", summary: "低亮度深色常规", timeLabel: "23:05"),
+            ],
+            sidebarColorOverride: NSColor(white: 24 / 255.0, alpha: 1),
+            pinnedColorOverride: NSColor(white: 34 / 255.0, alpha: 1)
+        )
+        let dimDarkTitles = try NativeWeChatOCRSensor.sidebarReadings(
+            in: dimDarkImg,
+            paneLeft: sensor.detectPaneLeft(cgImage: dimDarkImg, hasSidebar: true)
+        ).map(\.title)
+        XCTAssertEqual(dimDarkTitles, ["超暗置顶", "超暗常规"],
+                       "Dim dark theme rows must not be dropped; got \(dimDarkTitles)")
+
+        // E. 1x all-pinned dark sidebar skips unfocused gray selected row and keeps pinned rows
+        let dark1xLayout = LayoutSpec(
+            width: 1512, height: 949, railWidth: 60, sidebarRight: 359,
+            headerHeight: 68, rowHeight: 80, firstRowTop: 68,
+            avatarLeftOffset: 12, avatarSize: 50, textLeftOffset: 72, rightMargin: 13,
+            scale: 1.0, dark: true, drawHeaderDivider: true, drawRailDivider: true
+        )
+        let dark1xAllPinnedImg = try renderSidebarWindow(layout: dark1xLayout, rows: [
+            SyntheticRowSpec(title: "一倍全置顶灰选", summary: "一倍屏灰选跳过", timeLabel: "22:35", selected: true, selectedColor: darkSelGray),
+            SyntheticRowSpec(title: "一倍置顶甲", summary: "一倍置顶摘要甲", timeLabel: "22:30", pinned: true),
+            SyntheticRowSpec(title: "一倍置顶乙", summary: "一倍置顶摘要乙", timeLabel: "22:25", pinned: true),
+            SyntheticRowSpec(title: "一倍置顶丙", summary: "一倍置顶摘要丙", timeLabel: "22:20", pinned: true),
+        ])
+        let dark1xAllPinnedTitles = try NativeWeChatOCRSensor.sidebarReadings(
+            in: dark1xAllPinnedImg,
+            paneLeft: Double(dark1xLayout.sidebarRight + 2) / Double(dark1xLayout.width)
+        ).map(\.title)
+        XCTAssertEqual(dark1xAllPinnedTitles, ["一倍置顶甲", "一倍置顶乙", "一倍置顶丙"],
+                       "1x all-pinned dark sidebar must skip unfocused gray selected row; got \(dark1xAllPinnedTitles)")
+    }
 }

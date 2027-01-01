@@ -82,8 +82,10 @@ private enum SidebarExtractor {
         let listLeft: Int
         let listRight: Int
         let listTop: Int
+        let hasHeaderDivider: Bool
         let scale: Double
         let canvasRGB: RGB
+        let headerCanvasRGB: RGB?
 
         var width: Int { pixels.width }
         var height: Int { pixels.height }
@@ -134,15 +136,31 @@ private enum SidebarExtractor {
         guard !rows.isEmpty else { return [] }
 
         let observations = try recognizeRows(in: frame, rows: rows)
-        var results: [SidebarReading] = []
-        results.reserveCapacity(rows.count)
+        var parsed: [(slotIndex: Int, slot: SidebarRowSlot, reading: SidebarReading, titleObs: [SidebarObservation])] = []
+        parsed.reserveCapacity(rows.count)
 
-        for row in rows {
-            if let reading = try parseRow(row, in: frame, observations: observations) {
-                results.append(reading)
+        for (index, row) in rows.enumerated() {
+            if let hit = try parseRow(row, in: frame, observations: observations) {
+                parsed.append((index, row, hit.reading, hit.titleObs))
             }
         }
-        return results
+
+        // Guard S3: when the search header has no hairline divider (flat header), a scrolled compact first row
+        // can leave its avatar completely unclipped while slicing the top half of its title text.
+        if !frame.hasHeaderDivider,
+           let first = parsed.first,
+           first.slotIndex == 0,
+           first.slot.rowTop <= Int((90.0 * frame.scale).rounded()),
+           isFlatHeaderTopClippedFirstRow(
+               first: (first.slot, first.reading, first.titleObs),
+               siblings: parsed.dropFirst().map { ($0.slot, $0.reading, $0.titleObs) },
+               in: frame
+           )
+        {
+            parsed.removeFirst()
+        }
+
+        return parsed.map(\.reading)
     }
 
     // MARK: - Stage 1: Bounded Sidebar Crop & Frame Geometry
@@ -180,7 +198,7 @@ private enum SidebarExtractor {
         ) else { return nil }
 
         // 4. Locate bottom of top search bar.
-        let listTop = locateListTop(
+        let (listTop, hasHeaderDivider) = locateListTop(
             pixels: pixels,
             listLeft: listLeft,
             listRight: listRight,
@@ -189,14 +207,26 @@ private enum SidebarExtractor {
         )
         guard listTop < fullH - max(60, Int(60.0 * initialScale)) else { return nil }
 
+        // 5. Estimate neutral header canvas color around the search bar (recovers unpinned canvas luma when all rows are pinned).
+        let headerCanvasRGB = estimateHeaderCanvasRGB(
+            pixels: pixels,
+            listLeft: listLeft,
+            listRight: listRight,
+            listTop: listTop,
+            scale: initialScale,
+            pixel: pixel
+        )
+
         return SidebarFrame(
             image: cropped,
             pixels: pixels,
             listLeft: listLeft,
             listRight: listRight,
             listTop: listTop,
+            hasHeaderDivider: hasHeaderDivider,
             scale: initialScale,
-            canvasRGB: canvasRGB
+            canvasRGB: canvasRGB,
+            headerCanvasRGB: headerCanvasRGB
         )
     }
 
@@ -429,20 +459,79 @@ private enum SidebarExtractor {
         return RGB(r: rs[m], g: gs[m], b: bs[m])
     }
 
+    private static func estimateHeaderCanvasRGB(
+        pixels: NativeWeChatOCRSensor.RGBABuffer,
+        listLeft: Int,
+        listRight: Int,
+        listTop: Int,
+        scale: Double,
+        pixel: (Int, Int) -> RGB
+    ) -> RGB? {
+        let h = pixels.height
+        let topLimit = min(h - 2, listTop - max(3, Int((3.0 * scale).rounded())))
+        let x0 = listLeft + max(2, Int((2.0 * scale).rounded()))
+        let x1 = listRight - max(2, Int((2.0 * scale).rounded()))
+        guard topLimit >= max(10, Int((12.0 * scale).rounded())), x1 > x0 + 20 else { return nil }
+
+        var bins = [Int](repeating: 0, count: 64)
+        var samples: [RGB] = []
+        samples.reserveCapacity(192)
+
+        func collect(xStart: Int, xEnd: Int, yStart: Int, yEnd: Int, nx: Int, ny: Int) {
+            guard xEnd > xStart, yEnd > yStart, nx > 0, ny > 0 else { return }
+            for gy in 0..<ny {
+                let y = yStart + ((yEnd - yStart) * (gy * 2 + 1)) / (ny * 2)
+                for gx in 0..<nx {
+                    let x = xStart + ((xEnd - xStart) * (gx * 2 + 1)) / (nx * 2)
+                    let c = pixel(x, y)
+                    if c.isSelectedGreen || c.isUnreadRed || c.chroma > 14 { continue }
+                    let bin = min(63, max(0, c.luma / 4))
+                    bins[bin] += 1
+                    samples.append(c)
+                }
+            }
+        }
+
+        let stripInsetX = max(8, Int((10.0 * scale).rounded()))
+        let topBandY0 = max(2, Int((3.0 * scale).rounded()))
+        let topBandY1 = min(topLimit, max(topBandY0 + 2, Int((11.0 * scale).rounded())))
+        collect(xStart: x0 + stripInsetX, xEnd: x1 - stripInsetX, yStart: topBandY0, yEnd: topBandY1, nx: 12, ny: 3)
+
+        let botBandY0 = max(topBandY1, topLimit - max(4, Int((8.0 * scale).rounded())))
+        collect(xStart: x0 + stripInsetX, xEnd: x1 - stripInsetX, yStart: botBandY0, yEnd: topLimit, nx: 12, ny: 3)
+
+        let marginW = max(3, Int((7.0 * scale).rounded()))
+        collect(xStart: x0, xEnd: min(x1, x0 + marginW), yStart: topBandY0, yEnd: topLimit, nx: 2, ny: 8)
+        collect(xStart: max(x0, x1 - marginW), xEnd: x1, yStart: topBandY0, yEnd: topLimit, nx: 2, ny: 8)
+
+        guard samples.count >= 16,
+              let bestBin = bins.indices.max(by: { bins[$0] < bins[$1] }),
+              bins[bestBin] >= 8 else { return nil }
+
+        let center = bestBin * 4 + 2
+        let near = samples.filter { abs($0.luma - center) <= 6 }
+        guard !near.isEmpty else { return nil }
+        let rs = near.map(\.r).sorted()
+        let gs = near.map(\.g).sorted()
+        let bs = near.map(\.b).sorted()
+        let m = near.count / 2
+        return RGB(r: rs[m], g: gs[m], b: bs[m])
+    }
+
     private static func locateListTop(
         pixels: NativeWeChatOCRSensor.RGBABuffer,
         listLeft: Int,
         listRight: Int,
         scale: Double,
         pixel: (Int, Int) -> RGB
-    ) -> Int {
+    ) -> (listTop: Int, hasDivider: Bool) {
         let h = pixels.height
         let minY = max(24, Int((42.0 * scale).rounded()))
         let maxY = min(h - 60, Int((86.0 * scale).rounded()))
         let x0 = listLeft + 4
         let x1 = listRight - 4
         let span = x1 - x0
-        guard minY <= maxY, span >= 80 else { return min(h, max(48, Int((54.0 * scale).rounded()))) }
+        guard minY <= maxY, span >= 80 else { return (min(h, max(48, Int((54.0 * scale).rounded()))), false) }
 
         // Require coverage all the way to both sidebar edges so the inset rounded search pill never triggers.
         let edgeSpan = max(3, Int((4.0 * scale).rounded()))
@@ -480,15 +569,15 @@ private enum SidebarExtractor {
                 while bottom < min(h, y + 4) && pixel(x0 + span / 2, bottom).maxDiff(pixel(x0 + span / 2, y)) <= 2 {
                     bottom += 1
                 }
-                return bottom
+                return (bottom, true)
             }
             if subtleHit == nil && subtleHits * 100 >= span * 94 && variance <= 25.0 {
                 subtleHit = y + 1
             }
         }
 
-        if let hit = subtleHit { return hit }
-        return max(48, Int((52.0 * scale).rounded()))
+        if let hit = subtleHit { return (hit, true) }
+        return (max(48, Int((52.0 * scale).rounded())), false)
     }
 
     // MARK: - Stage 2: Avatar-Anchored Row Detection & Popup / Selection / Clipping Filters
@@ -785,14 +874,32 @@ private enum SidebarExtractor {
             ))
         }
 
-        // Guard unfocused/gray selected rows even when most visible rows are pinned (shifting canvasRGB
-        // toward pinned luma). Keep normal and pinned neutral rows (delta <= 18 from base polarity).
+        // Guard unfocused/gray selected rows even when all or most visible rows are pinned (shifting canvasRGB
+        // toward pinned luma). Anchor baseLuma to neutral header canvas when close (<= 12 luma) in the unpinned
+        // direction, and never drop a neutral luma level shared by >= 2 rows (at most one row can be selected).
         if slots.count >= 2 {
             let isLight = frame.canvasRGB.luma >= 128
-            if isLight, let baseLuma = slots.map(\.bgRGB.luma).max() {
-                slots.removeAll { baseLuma - $0.bgRGB.luma >= 19 }
-            } else if !isLight, let baseLuma = slots.map(\.bgRGB.luma).min() {
-                slots.removeAll { $0.bgRGB.luma - baseLuma >= 19 }
+            let slotLumas = slots.map(\.bgRGB.luma)
+            if isLight, var baseLuma = slotLumas.max() {
+                if let hdr = frame.headerCanvasRGB, hdr.chroma <= 12,
+                   hdr.luma > baseLuma, hdr.luma - frame.canvasRGB.luma <= 12
+                {
+                    baseLuma = hdr.luma
+                }
+                slots.removeAll { slot in
+                    guard baseLuma - slot.bgRGB.luma >= 19 else { return false }
+                    return slotLumas.filter { abs($0 - slot.bgRGB.luma) <= 2 }.count == 1
+                }
+            } else if !isLight, var baseLuma = slotLumas.min() {
+                if let hdr = frame.headerCanvasRGB, hdr.chroma <= 12,
+                   hdr.luma < baseLuma, frame.canvasRGB.luma - hdr.luma <= 12
+                {
+                    baseLuma = hdr.luma
+                }
+                slots.removeAll { slot in
+                    guard slot.bgRGB.luma - baseLuma >= 19 else { return false }
+                    return slotLumas.filter { abs($0 - slot.bgRGB.luma) <= 2 }.count == 1
+                }
             }
         }
 
@@ -962,6 +1069,10 @@ private enum SidebarExtractor {
         var ry1 = by0
         var redCount = 0
         var outsideRedCount = 0
+        var extTopMinX = bx1
+        var extTopMaxX = bx0
+        var extRightMinY = by1
+        var extRightMaxY = by0
 
         for y in by0..<by1 {
             for x in bx0..<bx1 {
@@ -973,19 +1084,33 @@ private enum SidebarExtractor {
                     redCount += 1
                     if y < avatar.minY || x >= avatar.maxX {
                         outsideRedCount += 1
+                        if y < avatar.minY {
+                            extTopMinX = min(extTopMinX, x)
+                            extTopMaxX = max(extTopMaxX, x + 1)
+                        }
+                        if x >= avatar.maxX {
+                            extRightMinY = min(extRightMinY, y)
+                            extRightMaxY = max(extRightMaxY, y + 1)
+                        }
                     }
                 }
             }
         }
         guard redCount > 0, rx1 > rx0, ry1 > ry0 else { return nil }
 
-        // A real unread badge protrudes outside the avatar top or right edge into the row margin/gutter.
-        // Red graphics confined inside the avatar bounds must never be mistaken for an unread badge.
+        // A real unread badge protrudes outside the avatar top or right edge into the row margin/gutter,
+        // and its protruding cap itself must be numbered-badge-sized (rejecting 8-10pt mute dots even when
+        // adjacent to a red 9-grid corner tile inside the avatar).
         let minProtrude = max(2, Int((2.5 * scale).rounded()))
         let minOutsideRed = max(6, Int((6.0 * scale * scale).rounded()))
         let protrudesTop = ry0 <= avatar.minY - minProtrude
         let protrudesRight = rx1 >= avatar.maxX + minProtrude
-        guard (protrudesTop || protrudesRight), outsideRedCount >= minOutsideRed else { return nil }
+        let extTopW = max(0, extTopMaxX - extTopMinX)
+        let extRightH = max(0, extRightMaxY - extRightMinY)
+        let minExteriorCapSpan = max(11, Int((11.5 * scale).rounded()))
+        guard (protrudesTop || protrudesRight),
+              outsideRedCount >= minOutsideRed,
+              max(extTopW, extRightH) >= minExteriorCapSpan else { return nil }
 
         let rw = rx1 - rx0
         let rh = ry1 - ry0
@@ -997,6 +1122,31 @@ private enum SidebarExtractor {
         guard rw >= minNumberedSize, rh >= minNumberedSize,
               rh <= maxBadgeH, rw <= maxBadgeW,
               Double(rw) >= Double(rh) * 0.78 else { return nil }
+
+        // Verify convex circular/pill 4-quadrant fill symmetry so an L-shaped merge of a protruding red
+        // mute dot and an interior red avatar corner tile (empty TL/BR quadrants) is rejected.
+        let midX = rx0 + rw / 2
+        let midY = ry0 + rh / 2
+        let quadrants = [
+            (rx0, midX, ry0, midY),
+            (midX, rx1, ry0, midY),
+            (rx0, midX, midY, ry1),
+            (midX, rx1, midY, ry1),
+        ]
+        for (qx0, qx1, qy0, qy1) in quadrants {
+            let qArea = (qx1 - qx0) * (qy1 - qy0)
+            guard qArea > 0 else { return nil }
+            var qFill = 0
+            for y in qy0..<qy1 {
+                for x in qx0..<qx1 {
+                    let c = frame.rgb(x: x, y: y)
+                    if c.isUnreadRed || (c.g >= 155 && c.b >= 155 && c.r >= 175) {
+                        qFill += 1
+                    }
+                }
+            }
+            guard qFill * 100 >= qArea * 48 else { return nil }
+        }
 
         // Require bright white digit pixels inside the red badge interior.
         let inX0 = rx0 + max(1, rw / 8)
@@ -1335,7 +1485,7 @@ private enum SidebarExtractor {
         _ row: SidebarRowSlot,
         in frame: SidebarFrame,
         observations: [SidebarObservation]
-    ) throws -> SidebarReading? {
+    ) throws -> (reading: SidebarReading, titleObs: [SidebarObservation])? {
         let rowH = Double(row.rowHeight)
         let splitY = Double(row.rowTop) + rowH * 0.53
         let minMidY = Double(row.rowTop) + rowH * 0.08
@@ -1357,8 +1507,8 @@ private enum SidebarExtractor {
         let lower = rowObs.filter { $0.rect.midY >= splitY }.sorted { $0.rect.minX < $1.rect.minX }
         guard !upper.isEmpty, !lower.isEmpty else { return nil }
 
-        // 1. Parse upper band into (title, timeLabel) with conservative truncation rejection.
-        guard let (title, timeLabel) = parseUpperBand(upper, row: row, frame: frame) else { return nil }
+        // 1. Parse upper band into (title, timeLabel, titleObs) with conservative truncation rejection.
+        guard let (title, timeLabel, titleObs) = parseUpperBand(upper, row: row, frame: frame) else { return nil }
 
         // 2. Parse lower band into (summary, truncated), excluding optional muted bell icon on the right.
         guard let (summary, truncated) = parseLowerBand(lower, row: row, frame: frame) else { return nil }
@@ -1371,20 +1521,174 @@ private enum SidebarExtractor {
             unread = nil
         }
 
-        return SidebarReading(
+        let reading = SidebarReading(
             title: title,
             summary: summary,
             timeLabel: timeLabel,
             unread: unread,
             truncated: truncated
         )
+        return (reading, titleObs)
+    }
+
+    private struct TitleInkMetrics {
+        let minY: Int
+        let maxY: Int
+        let topOffset: Int
+        let botOffset: Int
+        let height: Int
+        let hasRazorFlatTop: Bool
+    }
+
+    private static func measureTitleInkMetrics(
+        slot: SidebarRowSlot,
+        titleObs: [SidebarObservation],
+        in frame: SidebarFrame
+    ) -> TitleInkMetrics? {
+        guard let first = titleObs.first else { return nil }
+        let padY = max(4, Int((4.0 * frame.scale).rounded()))
+        let x0 = max(slot.textLeft, first.rect.minX - max(2, Int((2.0 * frame.scale).rounded())))
+        let x1 = min(slot.textRight, (titleObs.map(\.rect.maxX).max() ?? first.rect.maxX) + max(2, Int((2.0 * frame.scale).rounded())))
+        let y0 = max(slot.rowTop, (titleObs.map(\.rect.minY).min() ?? slot.rowTop) - padY)
+        let y1 = min(slot.rowTop + (slot.rowHeight * 58) / 100, (titleObs.map(\.rect.maxY).max() ?? (slot.rowTop + slot.rowHeight / 2)) + padY)
+        guard x1 > x0 + 6, y1 > y0 + 4 else { return nil }
+
+        var maxOverall = 0
+        for y in y0..<y1 {
+            for x in x0..<x1 {
+                let d = frame.rgb(x: x, y: y).maxDiff(slot.bgRGB)
+                if d > maxOverall { maxOverall = d }
+            }
+        }
+        let inkThresh = max(18, min(28, maxOverall / 5))
+        guard maxOverall >= inkThresh * 2 else { return nil }
+
+        var minY = y1
+        var maxY = y0
+        for y in y0..<y1 {
+            var hit = false
+            for x in x0..<x1 {
+                if frame.rgb(x: x, y: y).maxDiff(slot.bgRGB) >= inkThresh {
+                    hit = true
+                    break
+                }
+            }
+            if hit {
+                if y < minY { minY = y }
+                maxY = y + 1
+            }
+        }
+        guard maxY > minY else { return nil }
+
+        // Detect a razor-sharp horizontal scroll-clip across the topmost ink scanline:
+        // zero ink immediately above minY, while >= 3 distinct horizontal stroke runs hit strong
+        // full-contrast ink (>= 65% of maxOverall) right on minY.
+        let strongThresh = max(inkThresh, (maxOverall * 65) / 100)
+        var aboveHasInk = false
+        if minY > 0 {
+            let checkAboveY = minY - 1
+            for x in x0..<x1 {
+                if frame.rgb(x: x, y: checkAboveY).maxDiff(slot.bgRGB) >= inkThresh {
+                    aboveHasInk = true
+                    break
+                }
+            }
+        }
+        var strongRunsOnTop = 0
+        var inRun = false
+        for x in x0..<x1 {
+            let isStrong = frame.rgb(x: x, y: minY).maxDiff(slot.bgRGB) >= strongThresh
+            if isStrong {
+                if !inRun {
+                    strongRunsOnTop += 1
+                    inRun = true
+                }
+            } else {
+                inRun = false
+            }
+        }
+        let hasRazorFlatTop = !aboveHasInk && strongRunsOnTop >= 3
+
+        return TitleInkMetrics(
+            minY: minY,
+            maxY: maxY,
+            topOffset: minY - slot.rowTop,
+            botOffset: maxY - slot.rowTop,
+            height: maxY - minY,
+            hasRazorFlatTop: hasRazorFlatTop
+        )
+    }
+
+    private static func hasTallTitleGlyphs(_ title: String) -> Bool {
+        title.unicodeScalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value)
+                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
+                || (scalar.value >= 0x30 && scalar.value <= 0x39)
+        }
+    }
+
+    private static func isFlatHeaderTopClippedFirstRow(
+        first: (slot: SidebarRowSlot, reading: SidebarReading, titleObs: [SidebarObservation]),
+        siblings: [(slot: SidebarRowSlot, reading: SidebarReading, titleObs: [SidebarObservation])],
+        in frame: SidebarFrame
+    ) -> Bool {
+        guard let m0 = measureTitleInkMetrics(slot: first.slot, titleObs: first.titleObs, in: frame) else {
+            return false
+        }
+        let scale = frame.scale
+        let tall0 = hasTallTitleGlyphs(first.reading.title)
+
+        // Compare against complete sibling rows with tall glyphs so layout template variations
+        // (compact 64pt vs standard 80pt) never trigger generic drops on unclipped first rows.
+        let sibMetrics = siblings.compactMap { sib -> TitleInkMetrics? in
+            guard hasTallTitleGlyphs(sib.reading.title) else { return nil }
+            return measureTitleInkMetrics(slot: sib.slot, titleObs: sib.titleObs, in: frame)
+        }
+        if tall0 && !sibMetrics.isEmpty {
+            let sortedTop = sibMetrics.map(\.topOffset).sorted()
+            let sortedBot = sibMetrics.map(\.botOffset).sorted()
+            let sortedH = sibMetrics.map(\.height).sorted()
+            let mid = sibMetrics.count / 2
+            let sibTop = sortedTop[mid]
+            let sibBot = sortedBot[mid]
+            let sibH = sortedH[mid]
+
+            let clipTol = max(3, Int((2.5 * scale).rounded()))
+            let botTol = max(4, Int((3.5 * scale).rounded()))
+            let topShift = m0.topOffset - sibTop
+            let heightLoss = sibH - m0.height
+            let botDelta = abs(m0.botOffset - sibBot)
+            return topShift >= clipTol && heightLoss >= clipTol && botDelta <= botTol
+        }
+
+        // Single-row (or no tall-glyph siblings) fallback: severely shortened title height with a
+        // razor-flat multi-stroke clip aligned at or below the avatar top.
+        let minExpectedTallH = max(10, Int((10.5 * scale).rounded()))
+        if tall0 && sibMetrics.isEmpty && m0.height < minExpectedTallH && m0.hasRazorFlatTop
+            && m0.minY >= first.slot.avatar.minY - max(2, Int((2.0 * scale).rounded()))
+        {
+            return true
+        }
+        return false
+    }
+
+    private static func tightInkMinX(in rect: PixelRect, frame: SidebarFrame, bgRGB: RGB) -> Int {
+        guard rect.width >= 2, rect.height >= 2 else { return rect.minX }
+        for x in rect.minX..<rect.maxX {
+            for y in rect.minY..<rect.maxY {
+                if frame.rgb(x: x, y: y).maxDiff(bgRGB) >= 18 {
+                    return x
+                }
+            }
+        }
+        return rect.minX
     }
 
     private static func parseUpperBand(
         _ upper: [SidebarObservation],
         row: SidebarRowSlot,
         frame: SidebarFrame
-    ) -> (title: String, timeLabel: String)? {
+    ) -> (title: String, timeLabel: String, titleObs: [SidebarObservation])? {
         let textW = Double(row.textRight - row.textLeft)
         var titleObs = upper
         var timeLabel = ""
@@ -1395,12 +1699,13 @@ private enum SidebarExtractor {
             let last = titleObs[titleObs.count - 1]
             let prev = titleObs[titleObs.count - 2]
             let combined = "\(prev.text) \(last.text)"
+            let prevInkMinX = tightInkMinX(in: prev.rect, frame: frame, bgRGB: row.bgRGB)
             let smallGap = Double(last.rect.minX - prev.rect.maxX) <= Double(max(last.rect.height, prev.rect.height)) * 1.0
             let rightAligned = Double(last.rect.maxX) >= Double(row.textRight) - textW * 0.24
-                && Double(prev.rect.minX) >= Double(row.textLeft) + textW * 0.42
+                && Double(prevInkMinX) >= Double(row.textLeft) + textW * 0.42
             if smallGap && rightAligned && isSidebarTimestamp(combined) {
                 timeLabel = cleanTimeLabel(combined)
-                timestampMinX = prev.rect.minX
+                timestampMinX = prevInkMinX
                 titleObs.removeLast(2)
             }
         }
@@ -1408,12 +1713,13 @@ private enum SidebarExtractor {
         // Otherwise try the single rightmost observation as a timestamp.
         var mergedWithoutGap = false
         if timeLabel.isEmpty, let last = titleObs.last {
+            let lastInkMinX = tightInkMinX(in: last.rect, frame: frame, bgRGB: row.bgRGB)
             let rightAligned = Double(last.rect.maxX) >= Double(row.textRight) - textW * 0.24
-                && Double(last.rect.minX) >= Double(row.textLeft) + textW * 0.42
+                && Double(lastInkMinX) >= Double(row.textLeft) + textW * 0.42
             let reachesRightZone = Double(last.rect.maxX) >= Double(row.textRight) - textW * 0.24
             if titleObs.count >= 2 && rightAligned && isSidebarTimestamp(last.text) {
                 timeLabel = cleanTimeLabel(last.text)
-                timestampMinX = last.rect.minX
+                timestampMinX = lastInkMinX
                 titleObs.removeLast()
             } else if reachesRightZone,
                       let split = splitMergedTitleAndTimestamp(last.text)
@@ -1514,7 +1820,7 @@ private enum SidebarExtractor {
             }
         }
 
-        return (joinedTitle, timeLabel)
+        return (joinedTitle, timeLabel, titleObs)
     }
 
     private static func parseLowerBand(
@@ -1964,19 +2270,21 @@ private enum SidebarExtractor {
     }
 
     private static func estimatedTimestampWidth(_ timePart: String, obsHeight: Double, scale: Double) -> Double {
-        let em = max(9.5 * scale, min(obsHeight * 0.85, 14.0 * scale))
+        let em = max(9.0 * scale, min(obsHeight * 0.78, 12.6 * scale))
         var units = 0.0
         for scalar in timePart.unicodeScalars {
             if scalar.properties.isWhitespace {
-                units += 0.32
+                units += 0.28
             } else if (0x4E00...0x9FFF).contains(scalar.value) || (0x3000...0x303F).contains(scalar.value)
                         || (0xFF00...0xFFEF).contains(scalar.value)
             {
-                units += 1.02
+                units += 1.00
             } else if scalar.value < 128 && (scalar == ":" || scalar == "/" || scalar == "-" || scalar == "." || scalar == ",") {
-                units += 0.36
+                units += 0.32
+            } else if scalar.value >= 0x61 && scalar.value <= 0x7A {
+                units += 0.52
             } else {
-                units += 0.62
+                units += 0.60
             }
         }
         return max(em * 1.4, units * em)
@@ -1989,59 +2297,79 @@ private enum SidebarExtractor {
         row: SidebarRowSlot,
         frame: SidebarFrame
     ) -> (minX: Int?, foundCleanGap: Bool) {
-        // Anchor the search to the expected width of `timePart` from the observation's rightmost ink so an
-        // internal title space or fullwidth CJK punctuation gap (e.g. "、") cannot masquerade as the gap before the timestamp.
-        var obsInkMaxX = obs.rect.maxX
-        for x in stride(from: obs.rect.maxX - 1, through: obs.rect.minX, by: -1) {
-            var hasInk = false
+        // Precompute per-column peak contrast across the merged observation so we can both locate
+        // the true rightmost ink and verify that the slice to the right of a candidate gap contains
+        // only timestamp-contrast ink (never higher-contrast title characters clipped near wide dates).
+        let obsW = obs.rect.width
+        guard obsW >= 8 else { return (nil, false) }
+        var colPeak = [Int](repeating: 0, count: obsW)
+        var obsInkMaxX = obs.rect.minX
+        for dx in 0..<obsW {
+            let x = obs.rect.minX + dx
+            var peak = 0
             for y in obs.rect.minY..<obs.rect.maxY {
-                if frame.rgb(x: x, y: y).maxDiff(row.bgRGB) >= 18 {
-                    hasInk = true
-                    break
-                }
+                let d = frame.rgb(x: x, y: y).maxDiff(row.bgRGB)
+                if d > peak { peak = d }
             }
-            if hasInk {
-                obsInkMaxX = x + 1
-                break
-            }
+            colPeak[dx] = peak
+            if peak >= 18 { obsInkMaxX = x + 1 }
         }
+        guard obsInkMaxX > obs.rect.minX + 8 else { return (nil, false) }
 
         let estTimeW = estimatedTimestampWidth(timePart, obsHeight: Double(obs.rect.height), scale: frame.scale)
-        let minTimeW = max(8.0 * frame.scale, estTimeW * 0.58 - 4.0 * frame.scale)
-        let maxTimeW = estTimeW * 1.40 + 6.0 * frame.scale
+        let minTimeW = max(8.0 * frame.scale, estTimeW * 0.70 - 3.0 * frame.scale)
+        let maxTimeW = estTimeW * 1.24 + 4.0 * frame.scale
         let minGapLen = max(5, Int((5.0 * frame.scale).rounded()))
 
-        let winStart = max(obs.rect.minX + (obs.rect.width * 30) / 100, obsInkMaxX - Int(maxTimeW.rounded()))
+        let winStart = max(obs.rect.minX + (obsW * 30) / 100, obsInkMaxX - Int(maxTimeW.rounded()))
         let winEnd = min(
             obs.rect.maxX - max(6, Int((Double(obs.rect.height) * 0.5).rounded())),
             obsInkMaxX - Int(minTimeW.rounded())
         )
         guard winEnd > winStart else { return (nil, false) }
 
+        // Compare title contrast (left 40% of merged box) against timestamp contrast (rightmost minTimeW).
+        // When title ink is clearly stronger than muted timestamp ink (standard WeChat light & dark themes),
+        // reject any candidate gap whose right side still contains title-strength ink.
+        let inkRelEnd = obsInkMaxX - obs.rect.minX
+        let leftSampleEnd = max(1, (inkRelEnd * 40) / 100)
+        let rightSampleStart = max(0, inkRelEnd - max(4, Int(minTimeW.rounded())))
+        let leftPeaks = colPeak[0..<leftSampleEnd].filter { $0 >= 18 }.sorted()
+        let titlePeak = leftPeaks.isEmpty ? 0 : leftPeaks[(leftPeaks.count * 9) / 10]
+        let timePeak = colPeak[rightSampleStart..<inkRelEnd].max() ?? 0
+        let titleContrastCutoff: Int? = (titlePeak - timePeak >= 30)
+            ? (timePeak + ((titlePeak - timePeak) * 55) / 100)
+            : nil
+
         // Begin scanning slightly left of winStart so a wide gap ending inside [winStart...winEnd] is measured cleanly.
         let scanStart = max(obs.rect.minX + 1, winStart - max(minGapLen * 2, Int((16.0 * frame.scale).rounded())))
+        let scanEnd = min(obs.rect.maxX - 1, winEnd)
         var bestGapStart = -1
         var bestGapEnd = -1
         var bestGapLen = 0
         var curStart = -1
 
-        for x in scanStart...min(obs.rect.maxX - 1, winEnd) {
-            var hasInk = false
-            for y in obs.rect.minY..<obs.rect.maxY {
-                if frame.rgb(x: x, y: y).maxDiff(row.bgRGB) >= 18 {
-                    hasInk = true
-                    break
-                }
-            }
+        for x in scanStart...scanEnd {
+            let hasInk = colPeak[x - obs.rect.minX] >= 18
             if !hasInk {
                 if curStart < 0 { curStart = x }
             } else if curStart >= 0 {
                 let gapEnd = x
                 let len = gapEnd - curStart
                 if gapEnd >= winStart && gapEnd <= winEnd && len >= minGapLen && len >= bestGapLen {
-                    bestGapLen = len
-                    bestGapStart = curStart
-                    bestGapEnd = gapEnd
+                    var rightPureTimestamp = true
+                    if let cutoff = titleContrastCutoff {
+                        let relStart = max(0, gapEnd - obs.rect.minX)
+                        for rdx in relStart..<inkRelEnd where colPeak[rdx] >= cutoff {
+                            rightPureTimestamp = false
+                            break
+                        }
+                    }
+                    if rightPureTimestamp {
+                        bestGapLen = len
+                        bestGapStart = curStart
+                        bestGapEnd = gapEnd
+                    }
                 }
                 curStart = -1
             }
