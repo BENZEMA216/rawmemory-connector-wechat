@@ -29,7 +29,9 @@ final class HeaderCaptureTests: XCTestCase {
     }
 
     // Same 2x point scale as the sensor, with a fixed-size title and optional low-contrast rule.
-    private func frame(_ height: Int, _ dark: Bool, _ divider: Bool, title: Bool = true) throws -> CGImage {
+    private func frame(_ height: Int, _ dark: Bool, _ divider: Bool, title: Bool = true,
+                       titleX: Int = 626, labelText: String = "ORCHARD ROOM",
+                       extra: (String, Int)? = nil) throws -> CGImage {
         let ctx = try XCTUnwrap(CGContext(data: nil, width: 1800, height: height, bitsPerComponent: 8,
                                           bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                           bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
@@ -49,10 +51,48 @@ final class HeaderCaptureTests: XCTestCase {
                 .foregroundColor: dark ? NSColor.white : NSColor.black,
             ])
         }
-        if title { label("ORCHARD ROOM", 626, 78) }
+        if title { label(labelText, titleX, 78) }
+        if let (suffix, x) = extra { label(suffix, x, 78) }
         label("OTHER ROOM", 540, 188)
         label("MESSAGE TEXT", 587, 388)
         return try XCTUnwrap(ctx.makeImage())
+    }
+
+    func testClippedNameDoesNotInheritPrefixEvenIfVisionMissesDots() throws {
+        let prefix = "绘画研习室"
+        let sid = ChatAmbientPolicy.canonicalSessionID(for: prefix)
+        var restricted = ChatAmbientPolicy(allowSessions: [sid])
+        restricted.ambientWatchTitles = [prefix]
+        for dark in [false, true] {
+            for suffix in ["…", "...", "⋯", "… (16)", "... (16)"] {
+                let shot = try frame(1300, dark, true, titleX: 550, labelText: prefix, extra: (suffix, 740))
+                let seen = try sensor.recognizeChat(shot, paneLeft: 0.28, inputFloor: 0.2, window: 12,
+                                                    windowTitle: nil, policy: restricted)
+                XCTAssertNil(seen?.0, suffix)
+                XCTAssertNil(try sensor.readChatHeader(shot, paneLeft: 0.28)?.label, suffix)
+            }
+            let menu = try frame(1300, dark, true, titleX: 550, labelText: prefix, extra: ("⋯", 1480))
+            let label = try XCTUnwrap(sensor.readChatHeader(menu, paneLeft: 0.28)?.label)
+            XCTAssertEqual(ChatAmbientPolicy.canonicalSessionID(for: label), sid)
+        }
+    }
+
+    func testBlankHeaderAndRejectedTextHaveSeparateCountsAndNoContents() async throws {
+        let health = DaemonHealthTracker(healthURL: nil)
+        let local = EngineManager(dataDir: engine.dataDir, baseURL: engine.baseURL, health: health)
+        let reader = NativeWeChatOCRSensor(engine: local, isPaused: { false }, onCaptureSummary: { _, _ in })
+        for misplaced in [false, true] {
+            let image = try frame(1300, false, true, title: misplaced, titleX: 960)
+            let read = try reader.routeCapturedImage(image, surface: .chat, windowTitle: "WeChat",
+                                                    genericTitle: true, paneLeft: 0.28, inputFloor: 0.2,
+                                                    window: 81, policy: policy)
+            guard case .noHeader = read else { return XCTFail("Unexpected chat identity") }
+            _ = await reader.acknowledge(("", read), window: 81, generation: 0, permitted: { true })
+        }
+        let counts = health.snapshot().toJSONObject()
+        XCTAssertEqual(counts["ocr_no_header"] as? Int, 2)
+        XCTAssertEqual(counts["ocr_header_text_rejected"] as? Int, 1)
+        XCTAssertFalse(String(describing: counts).contains("ORCHARD"))
     }
 
     func testFixedPointHeaderKeepsFirstBubbleAndItsPrivacy() throws {

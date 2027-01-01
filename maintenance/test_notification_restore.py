@@ -196,6 +196,28 @@ class RecoveryTests(unittest.TestCase):
         self.insert("成员甲: 同意", offset=2000)
         self.assertEqual(self.preview()["eligible"], 1)
 
+    def test_incoming_identity_recovery_matches_live_banner(self):
+        self.insert("SELF：提醒带伞", title="实验房间 (17)")
+        self.insert("我: 记得门卡", title="实验房间 (17)")
+        self.insert("草图已交", title="另一间（１６） 🔕")
+        self.insert("成员甲: 群里见", title="第三间 (8) 🔕")
+        self.insert("到门口了", title="self")
+        self.assertEqual(self.apply()["created"], 5)
+        received = {
+            (x["actor"], x["content"]["text"], x["context"]["is_group"])
+            for x in self.store.list_raw(agent=False, sources=["wechat"])
+        }
+        self.assertEqual(
+            received,
+            {
+                ("peer", "提醒带伞", True),
+                ("peer", "记得门卡", True),
+                ("peer", "草图已交", True),
+                ("成员甲", "群里见", True),
+                ("peer", "到门口了", False),
+            },
+        )
+
     def test_known_older_group_and_quote_and_caption(self):
         self.history(group=True, offset=-7200000)
         self.insert("[3条] [有人@我] 成员乙: 会议记录")
