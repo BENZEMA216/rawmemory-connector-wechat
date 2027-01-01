@@ -689,6 +689,35 @@ final class ChatTitleReliabilityTests: XCTestCase {
         }
     }
 
+    func testMissingColorGlyphCannotAuthorizeAnotherRoom() throws {
+        let (sensor, _) = makeSensor()
+        let plain = "端侧研发组"
+        let variants = ["🚀 端侧研发组 (8)", "端侧研发组 🎉 (8)", "端侧🚀研发组 (8)", "端侧研发组 🚀",
+                        "🚀端侧研发组", "端侧研发组🪴"]
+        for dark in [false, true] {
+            for (idx, title) in (variants + [plain + " (8)", plain + " (8) 🔕"]).enumerated() {
+                let img = try renderWindow(width: 1800, height: 1400, sidebarWidth: 560, dark: dark) { _, _, h, pane in
+                    _ = drawText(title, x: pane + 46, topFromTop: 36, height: h, color: dark ? .white : .black)
+                }
+                var policy = ChatAmbientPolicy(ocrCaptureAllLocalOnly: false)
+                policy.allowSessions = [ChatAmbientPolicy.canonicalSessionID(for: plain)]
+                if idx < variants.count {
+                    policy.ambientExcludeTitles = [ChatAmbientPolicy.canonicalSessionKey(for: title)]
+                }
+                let out = try sensor.processCapturedImage(
+                    img, bundleIdentifier: "com.tencent.xinWeChat", windowTitle: "微信", windowWidth: 900,
+                    window: UInt32(910 + idx), policy: policy, force: true
+                )
+                if case .produced(let name, _, _) = out {
+                    XCTAssertGreaterThanOrEqual(idx, variants.count, "Lost a distinguishing glyph: \(title)")
+                    XCTAssertEqual(name, plain)
+                } else {
+                    XCTAssertLessThan(idx, variants.count, "Valid plain or muted room: \(title)")
+                }
+            }
+        }
+    }
+
     func testTrafficLightsOnDetachedDarkAndLightWindows() throws {
         let (sensor, _) = makeSensor()
         let p = ChatAmbientPolicy(ocrCaptureAllLocalOnly: true)

@@ -1066,6 +1066,28 @@ final class GroupSenderReliabilityTests: XCTestCase {
         XCTAssertEqual(events.compactMap { $0["actor"] as? String }, ["peer"])
     }
 
+    func testDarkVoiceAndGrayBadgeStaySeparateFromText() throws {
+        let theme = Theme.darkWeChat4
+        let voice = try renderGroupWindow(height: 2200, title: "DARK VOICE (12)", theme: theme, labels: [
+            RenderedLabel(text: "Frank", yTopFromTop: 200)
+        ], bubbles: [
+            RenderedBubble(side: "peer", lines: ["Unlabelled message after dark voice bubble"], yTopFromTop: 294, width: 640)
+        ], mediaBoxes: [
+            .init(xFromPaneLeft: 132, yTopFromTop: 232, width: 90, height: 48, fill: theme.peerBubble, borderFill: nil),
+            .init(xFromPaneLeft: 150, yTopFromTop: 246, width: 14, height: 20, fill: .hex(217,217,217), borderFill: nil)
+        ])
+        let voiceEvents = try XCTUnwrap(recognizeAuto(voice, window: 785)).1
+        XCTAssertEqual(voiceEvents.compactMap { $0["actor"] as? String }, ["peer"])
+        let badge = try renderGroupWindow(height: 2200, title: "DARK BADGE SOLO (8)", theme: theme, labels: [
+            RenderedLabel(text: "", yTopFromTop: 200, prefixBadgeText: "管理员", prefixBadgeFill: .hex(58, 58, 58))
+        ], bubbles: [
+            RenderedBubble(side: "peer", lines: ["Dark standalone gray badge"], yTopFromTop: 242, width: 460)
+        ])
+        let badgeEvents = try XCTUnwrap(recognizeAuto(badge, window: 786)).1
+        XCTAssertEqual(badgeEvents.compactMap { ($0["content"] as? [String: String])?["text"] }, ["Dark standalone gray badge"])
+        XCTAssertEqual(badgeEvents.compactMap { $0["actor"] as? String }, ["peer"])
+    }
+
     func testShortQuoteContinuationDoesNotSwitchSides() throws {
         for (index, theme) in [Theme.lightWeChat4, .darkWeChat4].enumerated() {
             let image = try renderGroupWindow(height: 2200, title: "SELF QUOTE REPRO (10)", theme: theme, bubbles: [
