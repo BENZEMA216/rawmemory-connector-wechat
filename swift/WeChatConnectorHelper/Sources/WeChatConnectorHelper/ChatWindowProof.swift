@@ -86,10 +86,22 @@ struct ChatControlStamp: Equatable {
         EngineManager.sha256Prefix(values.map(String.init).joined(separator: ","), length: 16)
     }
 
-    init?(in root: URL) {
+    init?(in root: URL, additional: [String] = [], directories: [String] = []) {
+        for name in directories {
+            var info = stat()
+            guard lstat(root.appendingPathComponent(name).path, &info) == 0 else {
+                guard errno == ENOENT else { return nil }
+                values.append(0)
+                continue
+            }
+            // A normal append changes directory timestamps, but a replacement
+            // or a change in access mode requires a new review.
+            values += [2, Int64(info.st_dev), Int64(bitPattern: info.st_ino),
+                       Int64(info.st_mode), Int64(info.st_uid)]
+        }
         for file in ["privacy_pause.json", "privacy_pause_history.json", "raw/_tombstones.jsonl",
                      "raw/_privacy_overrides.jsonl", "plugin_configs/rawmemory-connector-wechat.json",
-                     "inbox/chat/chat_allowlist.json"] {
+                     "inbox/chat/chat_allowlist.json"] + additional {
             let start = values.count
             defer {
                 if file.hasPrefix("raw/") { archiveActions.append(contentsOf: values[start...]) }

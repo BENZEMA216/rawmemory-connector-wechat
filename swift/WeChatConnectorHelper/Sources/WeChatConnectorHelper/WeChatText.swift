@@ -61,7 +61,12 @@ enum WeChatText {
         for scalar in decodeEntities(raw).unicodeScalars {
             if (field == .title || field == .ocrTitle) && scalar.properties.isWhitespace {
                 // Retain line boundaries until the vertical-column check runs on the OCR header.
-                text.append(field == .ocrTitle && Character(scalar).isNewline ? "\n" : " ")
+                if field == .ocrTitle && scalar.value == 0x3000 {
+                    // Preserve a literal ideographic space for watched room checks.
+                    text.unicodeScalars.append(scalar)
+                } else {
+                    text.append(field == .ocrTitle && Character(scalar).isNewline ? "\n" : " ")
+                }
                 keepMarks = false
                 continue
             }

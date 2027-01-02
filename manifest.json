@@ -2,7 +2,7 @@
   "schema_version": 2,
   "id": "rawmemory-connector-wechat",
   "name": "微信连接器 (社区插件)",
-  "version": "0.4.13",
+  "version": "0.4.17",
   "author": "BENZEMA216 (Community)",
   "license": "MIT",
   "homepage": "https://github.com/BENZEMA216/rawmemory-connector-wechat",
@@ -77,6 +77,14 @@
       "group": "聊天与通知实时捕获",
       "label": "全通知自动收录（仅本机私密）",
       "description": "所有来信横幅自动存入本机 local_only",
+      "default": false
+    },
+    {
+      "key": "group_recall_enabled",
+      "type": "boolean",
+      "group": "仅本机补充",
+      "label": "群聊昵称学习与多路召回",
+      "description": "需开启个人全量模式和屏幕识别。只核对指定收录的群，已开启全会话收录时沿用原范围。在本机用同群消息和头像特征核对昵称。仅保存随机加盐的同群匹配标记，最多 4096 条，查询只使用近 30 天的线索。推测昵称仅在群聊回看中显示。",
       "default": false
     },
     {
@@ -230,6 +238,17 @@
       "command": [
         "bin/wechat-connector-helper",
         "--request-permissions"
+      ]
+    },
+    {
+      "id": "group_recall",
+      "label": "群聊回看（仅本机）",
+      "description": "按群名、发言人和关键词查看最近的普通文字，核对昵称依据或清除本机学习标记。",
+      "command": [
+        "bin/wechat-connector-helper",
+        "--open-group-recall",
+        "--data-dir",
+        "{data_dir}"
       ]
     }
   ]

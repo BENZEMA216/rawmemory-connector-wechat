@@ -319,6 +319,6 @@ extension NativeWeChatOCRSensor {
                 self.seenMomentNormalizedBodies.removeFirst(self.seenMomentNormalizedBodies.count - 200)
             }
         }
-        return .produced(label: "朋友圈", events: events, commit: commit)
+        return .produced(label: "朋友圈", events: events, commit: CaptureCommit(commit))
     }
 }

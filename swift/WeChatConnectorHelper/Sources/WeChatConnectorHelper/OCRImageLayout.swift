@@ -63,6 +63,60 @@ extension NativeWeChatOCRSensor {
         return false
     }
 
+    /// Verify a subtle vertical edge continues through both top header and bottom composer bands,
+    /// separating true WeChat sidebar dividers from tall body cards in detached windows.
+    private func subtleDividerSpansHeaderAndComposer(_ image: CGImage, absX: Int) -> Bool {
+        let stripX = max(0, absX - 5)
+        let stripEnd = min(image.width, absX + 6)
+        let stripW = stripEnd - stripX
+        let center = absX - stripX
+        guard stripW >= 7, center >= 2, center < stripW - 2 else { return false }
+
+        func bandContinues(yStart: Int, yEnd: Int) -> Bool {
+            let bandH = yEnd - yStart
+            guard bandH >= 24,
+                  let strip = image.cropping(to: CGRect(x: stripX, y: yStart, width: stripW, height: bandH))
+            else { return false }
+            var gray = [UInt8](repeating: 0, count: stripW * bandH)
+            guard let ctx = CGContext(
+                data: &gray, width: stripW, height: bandH, bitsPerComponent: 8,
+                bytesPerRow: stripW, space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ) else { return false }
+            ctx.draw(strip, in: CGRect(x: 0, y: 0, width: stripW, height: bandH))
+
+            let minCol = max(2, center - 2)
+            let maxCol = min(stripW - 3, center + 2)
+            for cx in minCol...maxCol {
+                var hits = 0
+                var lumSum = 0
+                var lumSqSum = 0
+                for y in 0..<bandH {
+                    let rowOff = y * stripW
+                    let c = Int(gray[rowOff + cx])
+                    let l = Int(gray[rowOff + cx - 2])
+                    let r = Int(gray[rowOff + cx + 2])
+                    if abs(c - l) >= 3 || abs(c - r) >= 3 || abs(l - r) >= 3 {
+                        hits += 1
+                    }
+                    lumSum += c
+                    lumSqSum += c * c
+                }
+                if hits * 100 >= bandH * 75 {
+                    let mean = Double(lumSum) / Double(bandH)
+                    let variance = max(0.0, Double(lumSqSum) / Double(bandH) - mean * mean)
+                    if variance <= 36.0 { return true }
+                }
+            }
+            return false
+        }
+
+        let topEnd = min(96, image.height / 8)
+        let bottomStart = max(image.height * 84 / 100, image.height - 160)
+        let bottomEnd = image.height - 8
+        return bandContinues(yStart: 8, yEnd: topEnd) && bandContinues(yStart: bottomStart, yEnd: bottomEnd)
+    }
+
     /// Detect the vertical 1px/2px separator column between WeChat's chat-list sidebar and right chat pane in <1ms.
     func detectPaneLeft(cgImage: CGImage, hasSidebar: Bool) -> Double {
         let fallback = estimatePaneLeft(width: cgImage.width, hasSidebar: hasSidebar)
@@ -91,9 +145,12 @@ extension NativeWeChatOCRSensor {
 
         var bestX = -1
         var bestScore = 0.0
+        var subtleRuns: [(x: Int, score: Double)] = []
         for x in 2..<(sampleW - 2) {
             var edgeHits = 0
             var immHits = 0
+            var subtleHits = 0
+            var subtleImmHits = 0
             var lumSum = 0
             var lumSqSum = 0
             for y in 0..<sampleH {
@@ -109,27 +166,52 @@ extension NativeWeChatOCRSensor {
                 if abs(c - l1) >= 4 || abs(c - r1) >= 4 {
                     immHits += 1
                 }
+                if abs(c - l) >= 3 || abs(c - r) >= 3 || abs(l - r) >= 3 {
+                    subtleHits += 1
+                }
+                if abs(c - l1) >= 2 || abs(c - r1) >= 2 {
+                    subtleImmHits += 1
+                }
                 lumSum += c
                 lumSqSum += c * c
             }
             let edgeRatio = Double(edgeHits) / Double(sampleH)
-            if edgeRatio < 0.72 { continue }
+            let subtleRatio = Double(subtleHits) / Double(sampleH)
+            guard edgeRatio >= 0.72 || subtleRatio >= 0.90 else { continue }
             let mean = Double(lumSum) / Double(sampleH)
             let variance = max(0.0, Double(lumSqSum) / Double(sampleH) - mean * mean)
             // True UI dividers have very low vertical luminance variance.
-            if variance <= 90.0 {
+            if edgeRatio >= 0.72 && variance <= 90.0 {
                 let immRatio = Double(immHits) / Double(sampleH)
                 let score = edgeRatio * 100.0 + immRatio * 8.0 - variance * 0.25
                 if score > bestScore || (bestX >= 0 && x == bestX + 1 && score >= bestScore - 0.5) {
                     bestScore = score
                     bestX = x
                 }
+            } else if subtleRatio >= 0.90 && variance <= 25.0 {
+                let immRatio = Double(subtleImmHits) / Double(sampleH)
+                let score = subtleRatio * 100.0 + immRatio * 8.0 - variance * 0.5
+                if let last = subtleRuns.last, x <= last.x + 2 {
+                    if score > last.score || (x == last.x + 1 && score >= last.score - 0.5) {
+                        subtleRuns[subtleRuns.count - 1] = (x, score)
+                    }
+                } else {
+                    subtleRuns.append((x, score))
+                }
             }
         }
-        guard bestX > 0 else {
+        let chosenX: Int
+        if bestX > 0 {
+            chosenX = bestX
+        } else if let verifiedSubtle = subtleRuns.sorted(by: { $0.score > $1.score }).first(where: { candidate in
+            let absX = Int(round(Double(cropX) + (Double(candidate.x) + 0.5) * Double(cropW) / Double(sampleW)))
+            return subtleDividerSpansHeaderAndComposer(cgImage, absX: absX)
+        }) {
+            chosenX = verifiedSubtle.x
+        } else {
             return looksLikeSinglePaneWithoutSidebar(cgImage) ? 0.02 : fallback
         }
-        let detected = (Double(cropX) + (Double(bestX) + 0.5) * Double(cropW) / Double(sampleW)) / Double(cgImage.width)
+        let detected = (Double(cropX) + (Double(chosenX) + 0.5) * Double(cropW) / Double(sampleW)) / Double(cgImage.width)
         let inset = max(2.0, min(6.0, Double(cgImage.width) * 0.003)) / Double(cgImage.width)
         return min(0.56, max(0.07, detected + inset))
     }
@@ -227,7 +309,11 @@ extension NativeWeChatOCRSensor {
             // Vision often reads a group's member count as a separate, short, punctuation-heavy fragment.
             let memberCount = header && Self.isMemberCountFragment(item.text)
             guard memberCount || item.text.unicodeScalars.count > 3 || confidence >= 0.50 else { return nil }
-            guard memberCount || OCRQuality.accepts(item.text, title: header) else { return nil }
+            if header {
+                guard memberCount || ChatAmbientPolicy.acceptsHeaderText(item.text) else { return nil }
+            } else if !OCRQuality.accepts(item.text) {
+                return nil
+            }
             return item
         }
     }

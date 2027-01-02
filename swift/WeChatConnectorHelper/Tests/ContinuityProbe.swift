@@ -17,13 +17,21 @@ struct ContinuityProbe {
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
         let endpoint = LocalHub.endpoint(CommandLine.arguments[2])!
         let action = CommandLine.arguments[3]
-        let room = action == "separator" ? #"H\tPlan-读书室"# : "Marble Studio"
+        let room = ["separator": #"H\tPlan-读书室"#, "pictograph": "🌻手工小组",
+                    "presentation": "🌻\u{FE0F}手工小组", "smallGroup": "家"][action] ?? "Marble Studio"
         let lines = action == "single" ? ["First sample ready"] :
             ["First sample ready", "Second draft checked", "Third review tomorrow"]
         var policy = ChatAmbientPolicy(ocrCaptureAllLocalOnly: true)
-        policy.allowSessions = [ChatAmbientPolicy.canonicalSessionID(for: room)]
+        if action != "smallGroup" && action != "similarNames" {
+            policy.allowSessions = [ChatAmbientPolicy.canonicalSessionID(for: room)]
+        }
         let health = DaemonHealthTracker(healthURL: nil)
         let engine = EngineManager(dataDir: root, baseURL: endpoint, health: health)
+        if action == "pictograph" || action == "presentation" {
+            engine.replaceKnownSessions([room, "🌸手工小组", "手工小组"].map {
+                (sid: ChatAmbientPolicy.canonicalSessionID(for: $0), name: $0)
+            })
+        }
         let sensor = Sensor(engine: engine, isPaused: { false }, onCaptureSummary: { _, _ in })
         func frame(_ image: CGImage, force: Bool = false) throws -> (String, Sensor.SurfaceCaptureOutcome) {
             try sensor.evaluateFrame(image, surface: .chat, title: "WeChat", width: 1000,
@@ -55,13 +63,43 @@ struct ContinuityProbe {
             let actual = action != "revisit" && action != "existing"
             require(health.snapshot().ocrSenderUpdates == (actual ? 1 : 0))
             require(health.snapshot().ocrSenderTrackedCandidates >= 1)
-        case "separator":
+        case "presentation":
+            let panel = try renderChatFixture([lines[0]], header: room, dark: true)
+            let sibling = ChatAmbientPolicy.canonicalSessionID(for: "🌻手工小组")
+            policy.workbenchExclusions = [sibling]
+            guard case .noHeader = try frame(panel).1 else { return require(false) }
+            policy.workbenchExclusions.removeAll()
+            require(try await submit(panel, force: true) == 1)
+            require(health.snapshot().ocrTitlePictographFrames == 1)
+        case "similarNames":
+            let labels = [0: "冬青—周末 5月8号", 1: "冬青一周末 5月8号", 2: "新 8", 3: "新8"]
+            let rows = Array(repeating: "Ready to check", count: 4)
+            let panel = try renderChatFixture(rows, header: room, dark: true, labels: labels)
+            require(try await submit(panel) == 4)
+            require(try await submit(panel, force: true) == 0)
+        case "smallGroup":
+            let roomRows = Array(lines.prefix(1))
+            for count in [6, 8] {
+                let screen = try renderChatFixture(roomRows, header: room, selected: room, dark: true, memberCount: count)
+                require(try await submit(screen, force: true) == (count == 6 ? 1 : 0))
+            }
+        case "shortNeighbor":
+            let two = [lines[0], "Yep"]
+            let hidden = try renderChatFixture(two, header: room, hide: 0)
+            let named = try renderChatFixture(two, header: room, offset: -32)
+            require(try await submit(hidden) == 2)
+            require(try await submit(named, force: true) == 0)
+            require(try await submit(hidden) == 0)
+            require(health.snapshot().ocrSenderUpdates == 1)
+        case "separator", "pictograph":
             let two = Array(lines.prefix(2))
             require(try await submit(renderChatFixture(two, header: room, hide: 0)) == 2)
             require(try await submit(renderChatFixture(lines, header: nil, offset: -20, hide: 0)) == 0)
             require(try await submit(renderChatFixture(two, header: room, offset: -34)) == 1)
             require(health.snapshot().ocrTitleHeld == 1)
             require(health.snapshot().ocrTitleRecoveredCandidates == 1)
+            require(health.snapshot().ocrTitleConfirmedFrames == 2)
+            require(health.snapshot().ocrTitlePictographFrames == (action == "pictograph" ? 2 : 0))
             require(health.snapshot().ocrSenderUpdates == 1)
         case "title", "switch":
             let clear = try renderChatFixture(Array(lines.prefix(2)), header: room)

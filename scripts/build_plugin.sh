@@ -71,6 +71,7 @@ runtime_files = [
     "maintenance/notification_source.py", "maintenance/notification_plan.py",
     "maintenance/restore_notifications.py", "maintenance/notification_catchup.py",
     "maintenance/local_archive.py", "maintenance/sidebar_previews.py",
+    "maintenance/group_sources.py", "maintenance/group_veto.py", "maintenance/group_recall.py", "maintenance/sender_evidence.py",
 ]
 with zipfile.ZipFile(pkg_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     for rel in runtime_files:

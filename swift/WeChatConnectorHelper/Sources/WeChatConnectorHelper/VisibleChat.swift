@@ -31,6 +31,8 @@ struct VisibleChat {
         // needed to distinguish a new message from a clipped line of an old one.
         var fullBox: CGRect? = nil
         var touchesBoundary = false
+        var learningAvatar: NativeWeChatOCRSensor.PeerAvatar? = nil
+        var labelIssue: String? = nil
 
         var context: Event {
             get { event["context"] as? Event ?? [:] }

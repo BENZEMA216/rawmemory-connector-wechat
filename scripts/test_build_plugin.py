@@ -19,6 +19,7 @@ DEFAULT_BUNDLE_ID = "app.rawmemory.wechat-connector-helper"
 MAINTENANCE = {
     "notification_source.py", "notification_plan.py", "restore_notifications.py",
     "notification_catchup.py", "sidebar_previews.py", "local_archive.py",
+    "group_sources.py", "group_veto.py", "group_recall.py", "sender_evidence.py",
 }
 
 

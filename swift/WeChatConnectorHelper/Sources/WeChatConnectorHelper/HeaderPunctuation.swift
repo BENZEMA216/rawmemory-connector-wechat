@@ -109,8 +109,51 @@ extension NativeWeChatOCRSensor {
             return match.prefix
         }
 
+        // A dim mark can be inside Vision's bounding box and missing from
+        // the returned text. Check the end of the name, before a possible
+        // member count. Never choose between punctuation by shape alone.
+        private func missingTerminalMark(in title: String, line: CGRect) -> Bool {
+            let name = ChatAmbientPolicy.chatTitle(title)
+            guard let tail = name.display.last, tail.isLetter || tail.isNumber else { return false }
+            var parts = runs[...]
+            if name.hasCount {
+                // Each parenthesis and digit forms one tall component.
+                // Do not search farther back through letters in the name.
+                guard let start = title.lastIndex(where: { $0 == "(" || $0 == "（" }) else { return false }
+                let digits = title[start...].filter(\.isNumber).count
+                let count = parts.suffix(digits + 2)
+                guard (1...5).contains(digits), count.count == digits + 2,
+                      count.allSatisfy({ $0.height >= line.height * 0.52 }) else { return false }
+                parts = parts.dropLast(count.count)
+                guard let mark = parts.last, let opening = count.first,
+                      opening.minX - mark.maxX >= line.height * 0.1 else { return false }
+            }
+            guard let mark = parts.last, name.hasCount || mark.maxX == line.maxX,
+                  (2...7).contains(mark.width), (0.07...0.38).contains(mark.height / line.height),
+                  mark.width <= line.height * 0.22,
+                  let previous = parts.dropLast().map(\.maxX).max(),
+                  mark.minX - previous >= max(3, 0.1 * line.height)
+            else { return false }
+            let position = (mark.midY - line.minY) / line.height
+            let upper = position <= 0.36 && mark.height >= 1.3 * mark.width
+            let lower = position >= 0.62 && mark.height >= 0.75 * mark.width
+            return (upper || lower) && isolated(mark, line: line)
+        }
+
+        // A thin pictograph can be read as a literal asterisk. Check the
+        // ink nearest the right edge, even when it falls inside Vision's box.
+        // A real asterisk is raised and fits entirely above the baseline.
+        private func matchesTerminalAsterisk(_ line: CGRect) -> Bool {
+            let edge = line.maxX - max(3, 0.22 * line.height)
+            let tail = runs.filter { $0.maxX > edge && $0.minX < line.maxX }
+            guard let top = tail.map(\.minY).min(), let bottom = tail.map(\.maxY).max() else { return false }
+            return top <= line.minY + 0.42 * line.height &&
+                bottom <= line.minY + 0.78 * line.height && bottom - top <= 0.68 * line.height
+        }
+
         func checkingDots(in original: String) -> String? {
-            guard let line = textBox else { return nil }
+            guard let line = textBox, !missingTerminalMark(in: original, line: line) else { return nil }
+            if original.last == "*", !matchesTerminalAsterisk(line) { return nil }
             let match = glyphMatch(original)
             let title = match.map { $0.prefix + original.dropFirst($0.originalLength) } ?? original
             let confirmedDot = match?.hasDot == true
@@ -179,11 +222,12 @@ extension NativeWeChatOCRSensor {
             // Require a nearly full-height stroke with text to its right.
             let end = min(Int(line.maxX - line.height * 0.7), start + 420)
             guard start < end else { return nil }
-            let minimum = max(18, Int(ceil(line.height * 0.70)))
+            let small = line.height < 24
+            let minimum = max(small ? 13 : 18, Int(ceil(line.height * 0.70)))
             func ink(_ x: Int, _ y: Int) -> Bool {
                 abs(Int(gray[y * width + x]) - bg) >= contrast
             }
-            for y in rows where y + 19 <= rows.upperBound {
+            for y in rows where y + (small ? minimum : 19) <= rows.upperBound {
                 for x in start..<end where ink(x, y) && !ink(x - 1, y) {
                     var left = x, height = 0, stroke = 0
                     for row in y..<min(rows.upperBound, y + 55) {
@@ -192,11 +236,11 @@ extension NativeWeChatOCRSensor {
                         var n = 1
                         while n < 8 && ink(left + n, row) { n += 1 }
                         if height == 0 { stroke = n }
-                        guard (2...7).contains(n), abs(stroke - n) <= 1,
+                        guard ((small ? 1 : 2)...7).contains(n), abs(stroke - n) <= 1,
                               abs(Double(left - x) - 0.24 * Double(height)) <= 1.7 else { break }
                         height += 1
                     }
-                    if height >= minimum, left - x >= 4 {
+                    if height >= minimum, left - x >= (small ? 3 : 4) {
                         return (CGFloat(x + left + stroke) / 2 - line.minX) / line.width
                     }
                 }

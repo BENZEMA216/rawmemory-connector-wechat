@@ -36,7 +36,7 @@ final class NativeWeChatOCRSensor {
     }
 
     enum SurfaceCaptureOutcome {
-        case produced(label: String, events: [[String: Any]], commit: () -> Void)
+        case produced(label: String, events: [[String: Any]], commit: CaptureCommit)
         case held(HeaderMiss, commit: () -> Bool)
         case alreadyCaptured
         case noCandidates, noHeader(HeaderMiss), noBody
@@ -434,7 +434,7 @@ final class NativeWeChatOCRSensor {
             }
             guard evidenceIsLive() else { return nil }
             engine.health?.recordChatCandidates(events)
-            let result = await engine.ingestBatch(events, while: { permitted() && evidenceIsLive() })
+            let result = await engine.ingestBatch(events, learning: commit.learning, while: { permitted() && evidenceIsLive() })
             engine.health?.recordOutcome(.ocr, candidates: events.count, created: result)
             guard let created = result, permitted() else { return nil }
             let accepted = stateLock.withLock {

@@ -414,3 +414,25 @@ extension NativeWeChatOCRSensor {
         return PeerAvatar(digest: Array(hasher.finalize()))
     }
 }
+
+extension NativeWeChatOCRSensor.PeerAvatar {
+    /// Derives a room-scoped, keyed opaque token (64 lowercase hex) without exposing the raw digest.
+    func keyedToken(salt: Data, room: String) -> String? {
+        guard salt.count == 32, !room.isEmpty, digest.count == 32 else { return nil }
+        var roomScope = HMAC<SHA256>(key: SymmetricKey(data: salt))
+        roomScope.update(data: Data("avatar-room\u{001F}".utf8))
+        roomScope.update(data: Data(room.utf8))
+        let roomKey = SymmetricKey(data: Data(roomScope.finalize()))
+        var mac = HMAC<SHA256>(key: roomKey)
+        mac.update(data: Data("avatar\u{001F}".utf8))
+        mac.update(data: digest)
+        let bytes = Array(mac.finalize())
+        let hex: [UInt8] = Array("0123456789abcdef".utf8)
+        var out = [UInt8](repeating: 0, count: bytes.count * 2)
+        for (i, b) in bytes.enumerated() {
+            out[i * 2] = hex[Int(b >> 4)]
+            out[i * 2 + 1] = hex[Int(b & 0x0F)]
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+}

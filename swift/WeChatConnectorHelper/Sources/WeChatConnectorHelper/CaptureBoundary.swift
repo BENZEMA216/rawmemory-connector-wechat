@@ -318,6 +318,8 @@ final class DaemonHealthTracker: @unchecked Sendable {
         var headerMisses: [HeaderMiss: Int] = [:]
         var ocrSelfCandidates = 0, ocrGroupPeerCandidates = 0, ocrGroupSenderUnknown = 0
         var ocrTitleHeld = 0, ocrTitleRecoveredCandidates = 0
+        var ocrTitleConfirmedFrames = 0, ocrTitlePictographFrames = 0
+        var labelIssues: [String: Int] = [:]
         var ocrSenderTrackedCandidates = 0, ocrSenderUpdates = 0
         var ocrDuplicate = 0, notifDuplicate = 0
         var ocrReadErrors = 0
@@ -360,6 +362,8 @@ final class DaemonHealthTracker: @unchecked Sendable {
                 "ocr_group_peer_candidates": ocrGroupPeerCandidates,
                 "ocr_group_sender_unknown": ocrGroupSenderUnknown,
                 "ocr_title_held": ocrTitleHeld,
+                "ocr_title_confirmed_frames": ocrTitleConfirmedFrames,
+                "ocr_title_pictograph_frames": ocrTitlePictographFrames,
                 "ocr_title_recovered_candidates": ocrTitleRecoveredCandidates,
                 "ocr_sender_tracked_candidates": ocrSenderTrackedCandidates,
                 "ocr_sender_updates": ocrSenderUpdates,
@@ -380,6 +384,7 @@ final class DaemonHealthTracker: @unchecked Sendable {
                 "last_delivery_ok_at_ms": lastDeliveryOkAtMs,
                 "consecutive_delivery_failures": consecutiveDeliveryFailures,
             ]
+            for (key, value) in labelIssues { obj["ocr_sender_" + key] = value }
             for (key, value) in supplements { obj[key] = value }
             for (key, value) in supplementState { obj[key] = value }
             for reason in HeaderMiss.allCases {
@@ -541,8 +546,39 @@ final class DaemonHealthTracker: @unchecked Sendable {
         schedulePersist()
     }
 
+    // Confirmed foreground chat batches, including deduplicated deliveries.
+    // Counts are per frame, never per message or unique conversation.
+    func recordConfirmedTitle(pictograph: Bool) {
+        lock.withLock {
+            state.ocrTitleConfirmedFrames += 1
+            if pictograph { state.ocrTitlePictographFrames += 1 }
+        }
+    }
+
     func recordTitleHold() {
         lock.withLock { state.ocrTitleHeld += 1 }
+    }
+
+    // Accept only closed diagnostic codes. An unexpected label must never
+    // become a key or a value in health JSON.
+    func recordLabelIssues(_ chat: VisibleChat) {
+        guard chat.isGroup else { return }
+        lock.withLock {
+            for row in chat.messages where row.peer && row.actor == "peer" && !row.recalled {
+                let issue: String
+                switch row.labelIssue {
+                case "missing", "weak", "budget", "blocked", "layout": issue = row.labelIssue ?? "other"
+                default: issue = "other"
+                }
+                state.labelIssues[issue, default: 0] += 1
+            }
+        }
+    }
+
+    func recordLearning(count: Int, saved: Bool) {
+        lock.withLock {
+            state.labelIssues[saved ? "links_saved" : "links_unsaved", default: 0] += count
+        }
     }
 
     func recordSenderUpdates(_ count: Int) {

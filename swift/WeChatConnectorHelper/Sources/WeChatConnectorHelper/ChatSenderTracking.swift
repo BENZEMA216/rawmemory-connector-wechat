@@ -32,16 +32,36 @@ extension ChatHistory {
     /// This path is never available to bridge a missing title.
     private func senderPairs(_ next: Page) -> [Int: Int]? {
         if let pairs = bridge(next, forSender: true) { return pairs }
-        guard gap == nil, scope.window.canBridge, page.hasOneCompleteRow, next.hasOneCompleteRow,
-              let a = page.anchors.first, let b = next.anchors.first,
-              a.distinctive, b.distinctive, a.match.side == "peer", a.match.key == b.match.key,
+        guard gap == nil, scope.window.canBridge,
+              page.allRowsCompleteAndPlain, next.allRowsCompleteAndPlain,
+              page.anchors.count == next.anchors.count,
+              let index = page.anchors.firstIndex(where: \.distinctive) else { return nil }
+
+        // A short adjacent reply should not break the single-bubble proof.
+        // Every other bubble must be present, unique, in order and unchanged.
+        // Never use this fallback to assign a name to a short reply.
+        if page.anchors.count > 1 {
+            let pairs = page.alignedBubbles(next)
+            guard pairs.count == page.anchors.count else { return nil }
+            for i in page.anchors.indices where i != index {
+                let old = page.anchors[i], new = next.anchors[i]
+                guard pairs[i] == i, !old.distinctive, !new.distinctive,
+                      old.original.bodyHash == new.original.bodyHash, old.avatar == new.avatar,
+                      old.match.actor == new.match.actor else { return nil }
+            }
+        }
+        let a = page.anchors[index], b = next.anchors[index]
+        guard b.distinctive, a.match.side == "peer", a.match.key == b.match.key,
               a.match.actor == nil || b.match.actor == nil || a.match.actor == b.match.actor,
               a.avatar != nil, a.avatar == b.avatar else { return nil }
         let old = a.match.box, new = b.match.box
-        guard abs(old.minX - new.minX) <= 0.004, abs(old.maxX - new.maxX) <= 0.004,
+        // Vision's trailing edge can shift by a few pixels after scrolling.
+        // Allow that extra jitter only for a fully aligned multi-row frame.
+        let endTolerance: CGFloat = page.anchors.count == 1 ? 0.004 : 0.006
+        guard abs(old.minX - new.minX) <= 0.004, abs(old.maxX - new.maxX) <= endTolerance,
               abs(old.height - new.height) <= 0.006,
               abs(old.midY - new.midY) <= min(0.045, 1.5 * min(old.height, new.height)) else { return nil }
-        return [0: 0]
+        return [index: index]
     }
 
     /// An avatar is a veto or corroboration, never a directory of people. A

@@ -92,39 +92,190 @@ extension NativeWeChatOCRSensor {
 
     // A monochrome pictograph can also disappear between two words. Text
     // strokes have a uniform interior tone. Ignore antialiased edges and
-    // look for multiple solid shades inside one compact mark.
+    // inter-stroke valleys, and look for multiple solid shades inside one compact mark.
     private static func hasShadedMark(_ pixels: RGBABuffer, columns: Range<Int>) -> Bool {
         guard (18...64).contains(columns.count), pixels.height > 4,
               let background = pixels.canvasLuma else { return false }
-        let w = pixels.width
-        let neighbors = [-1, 1, w, -w, -w - 1, w + 1, w - 1, 1 - w]
-        var tones = [UInt8]()
-        for x in columns.dropFirst().dropLast() {
-            for y in 2..<(pixels.height - 2) {
-                let i = y * w + x
-                let value = pixels.bytes[4 * i]
-                guard abs(Int(value) - background) >= 15,
-                      neighbors.allSatisfy({ abs(Int(pixels.bytes[4 * (i + $0)]) - Int(value)) < 25 }) else { continue }
-                tones.append(value)
+        let w = pixels.width, h = pixels.height
+        @inline(__always)
+        func luma(_ index: Int) -> Int {
+            let offset = 4 * index
+            return (Int(pixels.bytes[offset]) + Int(pixels.bytes[offset + 1]) + Int(pixels.bytes[offset + 2])) / 3
+        }
+        var peak = 0
+        var top = h
+        var bottom = -1
+        var maxChroma = 0
+        var chroma32 = 0
+        var chroma48 = 0
+        for x in columns {
+            for y in 2..<(h - 2) {
+                let offset = 4 * (y * w + x)
+                let r = Int(pixels.bytes[offset]), g = Int(pixels.bytes[offset + 1]), b = Int(pixels.bytes[offset + 2])
+                let contrast = abs((r + g + b) / 3 - background)
+                let chroma = max(r, max(g, b)) - min(r, min(g, b))
+                if chroma > maxChroma { maxChroma = chroma }
+                if chroma >= 32 { chroma32 += 1 }
+                if chroma >= 48 { chroma48 += 1 }
+                if contrast >= 14 || chroma >= 24 {
+                    if contrast > peak { peak = contrast }
+                    if y < top { top = y }
+                    if y > bottom { bottom = y }
+                }
             }
         }
+        guard peak >= 15, bottom >= top else { return false }
+        // Localized chroma inside a non-control run cannot come from neutral or
+        // slightly off-white text even when split across gaps smaller than colorRuns.
+        if maxChroma >= 48 && (chroma32 >= 18 || chroma48 >= 10) {
+            return true
+        }
+        let runWidth = columns.count
+        let boxHeight = bottom - top + 1
+        let oppThresh = max(12, peak / 9)
+        let neutralMinContrast = max(15, peak / 2)
+        // Scale local flatness to foreground contrast so low/medium-contrast neutral
+        // grey antialiasing does not flood the interior sample set.
+        let flatTol = min(25, max(4, peak / 6))
+        let strictTol = min(19, max(4, peak / 9))
+        let neighbors = [-1, 1, w, -w, -w - 1, w + 1, w - 1, 1 - w]
+        var aboveBg = 0
+        var belowBg = 0
+        var neutralStrong = 0
+        var strictSquare = 0
+        var strictRow = [Int](repeating: 0, count: runWidth + 1)
+        var tones = [Int]()
+        var strictTones = [Int]()
+
+        func isStrokeValley(x: Int, y: Int, index: Int, contrast: Int) -> Bool {
+            // 1-to-2px background gaps pinched between parallel CJK strokes blur to
+            // intermediate luma under font smoothing or display scaling.
+            if y >= 3 && y + 3 < h {
+                let u1 = abs(luma(index - w) - background), d1 = abs(luma(index + w) - background)
+                let u2 = abs(luma(index - 2 * w) - background), d2 = abs(luma(index + 2 * w) - background)
+                let u3 = abs(luma(index - 3 * w) - background), d3 = abs(luma(index + 3 * w) - background)
+                if (u1 > contrast || u2 > contrast) && (d1 > contrast || d2 > contrast) &&
+                    min(max(u2, u3), max(d2, d3)) >= contrast + flatTol {
+                    return true
+                }
+            }
+            if x >= columns.lowerBound + 3 && x + 3 < columns.upperBound {
+                let l1 = abs(luma(index - 1) - background), r1 = abs(luma(index + 1) - background)
+                let l2 = abs(luma(index - 2) - background), r2 = abs(luma(index + 2) - background)
+                let l3 = abs(luma(index - 3) - background), r3 = abs(luma(index + 3) - background)
+                if (l1 > contrast || l2 > contrast) && (r1 > contrast || r2 > contrast) &&
+                    min(max(l2, l3), max(r2, r3)) >= contrast + flatTol {
+                    return true
+                }
+            }
+            return false
+        }
+
+        for y in max(2, top)...min(h - 3, bottom) {
+            var prevStrict = 0
+            for xi in 0..<runWidth {
+                let x = columns.lowerBound + xi
+                let i = y * w + x
+                let offset = 4 * i
+                let r = Int(pixels.bytes[offset]), g = Int(pixels.bytes[offset + 1]), b = Int(pixels.bytes[offset + 2])
+                let value = (r + g + b) / 3
+                let signedContrast = value - background
+                let contrast = abs(signedContrast)
+                if signedContrast >= oppThresh { aboveBg += 1 }
+                else if signedContrast <= -oppThresh { belowBg += 1 }
+                if contrast >= neutralMinContrast && (max(r, max(g, b)) - min(r, min(g, b))) <= 12 {
+                    neutralStrong += 1
+                }
+                var isStrictFlat = false
+                if contrast >= 15 && x > columns.lowerBound && x + 1 < columns.upperBound {
+                    var maxDiff = 0
+                    for offset in neighbors {
+                        let diff = abs(luma(i + offset) - value)
+                        if diff > maxDiff { maxDiff = diff }
+                    }
+                    if maxDiff < flatTol && !isStrokeValley(x: x, y: y, index: i, contrast: contrast) {
+                        tones.append(value)
+                        if maxDiff < strictTol {
+                            strictTones.append(value)
+                            isStrictFlat = true
+                        }
+                    }
+                }
+                let aboveStrict = strictRow[xi + 1]
+                if isStrictFlat {
+                    let side = min(prevStrict, min(strictRow[xi], aboveStrict)) + 1
+                    strictRow[xi + 1] = side
+                    if side > strictSquare { strictSquare = side }
+                } else {
+                    strictRow[xi + 1] = 0
+                }
+                prevStrict = aboveStrict
+            }
+        }
+        // Chromatic heterogeneity (both neutral core and localized color accent)
+        // rules out uniformly tinted monochrome text while catching tinted monochrome emojis.
+        if maxChroma >= 36 && chroma32 >= 6 && neutralStrong >= 24 {
+            return true
+        }
+        // Monochrome text on a flat header stays on one side of canvas background luma;
+        // peak/9 with >= 7 opposing pixels stays well above bicubic resampling ringing.
+        if min(aboveBg, belowBg) >= 7 {
+            return true
+        }
+        // A solid filled geometric interior (e.g. square, circle, heart pictograph)
+        // cannot be produced by stroked header text glyphs.
+        let minDim = min(runWidth, boxHeight)
+        if strictSquare >= 11 && strictSquare * 5 >= minDim * 2 && strictTones.count * 4 >= runWidth * boxHeight {
+            return true
+        }
+        // A filled pictograph can retain only slight shading at a small size,
+        // but must show real interior variation rather than flat-stroke AA tails.
+        if strictTones.count >= 8 {
+            strictTones.sort()
+            let count = strictTones.count
+            let qTrim = max(1, count / 10)
+            let lo = strictTones[1], hi = strictTones[count - 2]
+            let median = strictTones[count / 2]
+            let qDiff = strictTones[count - qTrim - 1] - strictTones[qTrim]
+            let medGap = min(hi - median, median - lo)
+            if count * 5 >= runWidth * runWidth,
+               hi - lo >= 20 && (qDiff >= 20 || (qDiff >= 10 && medGap >= 2)) {
+                return true
+            }
+            if count >= 40 && count * 14 >= runWidth * boxHeight {
+                let q20Trim = max(1, count / 5)
+                let q20Diff = strictTones[count - q20Trim - 1] - strictTones[q20Trim]
+                if hi - lo >= 24 && qDiff >= 20 && qDiff * 5 >= peak && q20Diff >= 8 && medGap >= 8 {
+                    return true
+                }
+            }
+        }
+        // Thin strokes need a stronger difference and a genuinely distinct shade
+        // to rule out rasterization and display resampling attenuation.
         guard tones.count >= 8 else { return false }
         tones.sort()
-        let trim = min(1, tones.count / 12)
-        // A filled pictograph can retain only slight shading at a small size.
-        // Thin strokes need a stronger difference to rule out rasterization.
-        let spread = tones.count * 5 >= columns.count * columns.count ? 20 : 56
-        return Int(tones[tones.count - trim - 1]) - Int(tones[trim]) >= spread
+        let trim = tones.count / 20
+        let lo = tones[trim], hi = tones[tones.count - trim - 1]
+        let diff = hi - lo
+        guard diff >= 56 else { return false }
+        let minContrast = min(abs(lo - background), abs(hi - background))
+        return diff * 5 >= peak * 2 || minContrast * 5 <= peak * 2 || (diff >= 64 && minContrast * 9 <= peak * 5)
     }
 
     static func hasUnresolvedHeaderSymbol(_ image: CGImage, ink: [Bool]) -> Bool {
+        verifiedHeaderControlColumns(image, ink: ink) == nil
+    }
+
+    /// Give later checks the exact same control ranges. Nil means an
+    /// unrecognized symbol, an empty list means ordinary text only.
+    static func verifiedHeaderControlColumns(_ image: CGImage, ink: [Bool]) -> [ClosedRange<Int>]? {
         guard let pixels = RGBABuffer(cgImage: image), pixels.width == ink.count,
-              let runs = colorRuns(pixels, ink: ink) else { return true }
+              let runs = colorRuns(pixels, ink: ink) else { return nil }
         var controls: [ClosedRange<Int>] = []
         for run in runs {
             guard let left = run.first?.x, let right = run.last?.x,
                   let candidate = Icon(run), headerControls.contains(where: { $0.matches(candidate) })
-            else { return true }
+            else { return nil }
             controls.append(left...right)
         }
         var x = 0
@@ -134,9 +285,9 @@ extension NativeWeChatOCRSensor {
             while x < ink.count && ink[x] { x += 1 }
             if !controls.contains(where: { $0.overlaps(left...(x - 1)) }),
                hasShadedMark(pixels, columns: left..<x) {
-                return true
+                return nil
             }
         }
-        return false
+        return controls
     }
 }

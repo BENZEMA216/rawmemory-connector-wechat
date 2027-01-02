@@ -10,6 +10,94 @@ struct ChatAmbientPolicy: Equatable {
     var notifCaptureAllLocalOnly: Bool = false
     var sidebarPreviewsEnabled: Bool = false
     var notificationCatchupEnabled: Bool = false
+    var groupRecallEnabled: Bool = false
+
+    // New Workbench versions expose explicitly watched titles. Broad capture
+    // remains a separate legacy setting, never implied by enabling review.
+    private var reviewWatchTitles: Set<String> {
+        Set(rawWatchTitles.filter(Self.reviewWatchTitle))
+    }
+
+    private static func reviewWatchTitle(_ raw: String) -> Bool {
+        let parsed = chatTitle(raw)
+        guard !parsed.display.isEmpty, !parsed.hasCount, raw.unicodeScalars.count <= 256,
+              raw.range(of: #"\s{2}|^[\s·…]|[\s·…]$|\.{3}$"#, options: .regularExpression) == nil
+        else { return false }
+        guard parsed.display.range(of: #"[\p{L}\p{N}\p{P}\p{S}]"#, options: .regularExpression) != nil
+        else { return false }
+        if raw.unicodeScalars.contains("\u{200D}") {
+            // Only allow a join control between emoji components.
+            let symbols = Array(raw.unicodeScalars.filter { $0.value != 0xFE0E && $0.value != 0xFE0F })
+            func canJoin(_ scalar: Unicode.Scalar) -> Bool {
+                let category = scalar.properties.generalCategory
+                return category == .otherSymbol || category == .modifierSymbol
+            }
+            for i in symbols.indices where symbols[i].value == 0x200D {
+                guard i > 0, i + 1 < symbols.count,
+                      canJoin(symbols[i - 1]), canJoin(symbols[i + 1]) else { return false }
+            }
+        }
+        for scalar in raw.unicodeScalars where scalar.value != 0x200D {
+            if iconArtifactGlyphs.contains(scalar), scalar != "×", scalar != "…" { return false }
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator, .privateUse, .unassigned:
+                return false
+            case .spaceSeparator where scalar.value != 32 && scalar.value != 0x3000: return false
+            default: break
+            }
+        }
+        return true
+    }
+
+    private static func literalHeader(_ observed: String) -> String {
+        observed.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "🔔🔕📌")))
+            .replacingOccurrences(of: #"\s*[（(]\s*[0-9０-９]+\s*[）)]$"#, with: "", options: .regularExpression)
+    }
+
+    // Keep the observed spelling all the way through scope checks. The
+    // alternate header can veto a match but cannot authorize a spelling.
+    func headersAgree(_ first: String, _ second: String) -> Bool {
+        let key = Self.canonicalSessionKey(for: first)
+        guard key == Self.canonicalSessionKey(for: second) else { return false }
+        guard groupRecallEnabled, !ocrCaptureAllLocalOnly, ambientWatchTitles.contains(key) else { return true }
+        return Self.literalHeader(first) == Self.literalHeader(second)
+    }
+
+    // Applies before a notification or screen row is emitted, including DMs
+    // whose original spelling must remain available as a negative witness.
+    func reviewedRoom(_ name: String, id: String, observed: String,
+                      tier: String) -> (name: String, tier: String)? {
+        guard groupRecallEnabled, !ocrCaptureAllLocalOnly else { return (name, tier) }
+        let literal = Self.literalHeader(observed)
+        let watched = reviewWatchTitles
+        let key = Self.canonicalSessionKey(for: literal)
+        guard watched.contains(literal) else {
+            return watched.contains(name) || ambientWatchTitles.contains(key) ? nil : (name, tier)
+        }
+        // Never take a cached display label as proof that normalization was
+        // lossless. An explicit link to a different identity is a conflict.
+        let display = Self.displayTitle(literal)
+        guard id == Self.canonicalSessionID(for: literal),
+              sessionDisplayNames[id].map({ $0 == literal }) ?? true,
+              Self.canonicalSessionKey(for: name) == key,
+              name == literal || name == display || name == WeChatText.sanitize(literal, as: .title)
+        else { return nil }
+        let exactGrant = allowSessions.contains(id) || allowSessions.contains(literal)
+        let local = literal != display || name != literal || !exactGrant
+        return (literal, local && tier == "shareable" ? "local_only" : tier)
+    }
+
+    var allowGroupRecall: Bool {
+        groupRecallEnabled && ambientOcrEnabled && defaultAllowedTier != "redacted" &&
+            (ocrCaptureAllLocalOnly || !reviewWatchTitles.isEmpty)
+    }
+
+    func allowsGroupRecall(id: String, title: String, observed: String? = nil) -> Bool {
+        guard allowGroupRecall, !isTitleExcluded(id), !isTitleExcluded(title) else { return false }
+        if ocrCaptureAllLocalOnly { return true }
+        if let observed, Self.literalHeader(observed) != title { return false }
+        return reviewWatchTitles.contains(title) && id == Self.canonicalSessionID(for: title)
+    }
 
     var allowSidebar: Bool {
         sidebarPreviewsEnabled && ambientOcrEnabled && ocrCaptureAllLocalOnly && defaultAllowedTier != "redacted"
@@ -88,9 +176,26 @@ struct ChatAmbientPolicy: Equatable {
         return "wx_amb_\(hex.prefix(12))"
     }
 
+    /// A short room name and its member count sometimes arrive in one Vision box.
+    /// Score the original name before normalization, exactly as for separate boxes.
+    static func acceptsHeaderText(_ raw: String) -> Bool {
+        if OCRQuality.accepts(raw, title: true) { return true }
+        // U+00D7 is in the Latin-1 range rejected by general OCR alongside Han.
+        // Score only an embedded sign as punctuation. Resolution still requires
+        // a literal opt-in and never grants sharing via the plain room's key.
+        if raw.contains("×"), raw.range(of: #"\p{Han}×\p{Han}"#, options: .regularExpression) != nil,
+           raw.filter({ $0 == "×" }).count == 1,
+           OCRQuality.accepts(raw.replacingOccurrences(of: "×", with: "·"), title: true) { return true }
+        guard !raw.contains(where: \.isNewline),
+              let badge = raw.range(of: #"(?:\([ \t]*[0-9]{1,5}[ \t]*\)|（[ \t]*[0-9]{1,5}[ \t]*）)$"#,
+                                    options: .regularExpression) else { return false }
+        let name = raw[..<badge.lowerBound].trimmingCharacters(in: .whitespaces)
+        return !name.isEmpty && OCRQuality.accepts(name, title: true)
+    }
+
     static func isPlausibleChatTitle(_ raw: String, fromOCR: Bool = true) -> Bool {
         // Compatibility normalization can silently turn a hallucinated glyph into a common name.
-        if fromOCR && !OCRQuality.accepts(raw, title: true) { return false }
+        if fromOCR && !acceptsHeaderText(raw) { return false }
         let norm = normalizeTitle(raw)
         if norm.isEmpty || (fromOCR && norm != raw && !OCRQuality.accepts(norm, title: true)) { return false }
         let lower = norm.lowercased()
@@ -130,6 +235,10 @@ struct ChatAmbientPolicy: Equatable {
     func resolveSession(for rawTitle: String, knownSessions: [(sid: String, name: String)],
                         fromOCR: Bool = true) -> (sid: String, name: String, policyName: String)? {
         guard Self.isPlausibleChatTitle(rawTitle, fromOCR: fromOCR) else { return nil }
+        if fromOCR, rawTitle.contains("×"), rawTitle.range(of: #"\p{Han}"#, options: .regularExpression) != nil {
+            guard allowGroupRecall, !ocrCaptureAllLocalOnly,
+                  reviewWatchTitles.contains(Self.literalHeader(rawTitle)) else { return nil }
+        }
         let norm = Self.normalizeTitle(rawTitle)
         guard !isTitleExcluded(norm) else { return nil }
         let key = Self.canonicalSessionKey(for: norm)
@@ -281,7 +390,7 @@ struct ChatAmbientPolicy: Equatable {
         return .unsafe
     }
 
-    private static func readRegularFileSafely(at url: URL) -> Data? {
+    static func readRegularFileSafely(at url: URL) -> Data? {
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { _ = Darwin.close(fd) }
@@ -319,7 +428,7 @@ struct ChatAmbientPolicy: Equatable {
             "ocr_capture_all", "notif_capture_all", "sidebar_previews_enabled", "notification_catchup_enabled",
             "notif_capture_all_local_only", "enable_clipboard_bridge", "capture_moments_enabled",
             "capture_articles_enabled", "capture_favorites_enabled", "capture_channels_enabled",
-            "capture_miniprogram_enabled", "articles_default_shareable",
+            "capture_miniprogram_enabled", "articles_default_shareable", "group_recall_enabled",
         ]
         for key in boolKeys where decoded[key] != nil {
             guard let flag = decoded[key] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else {
@@ -347,6 +456,7 @@ struct ChatAmbientPolicy: Equatable {
         p.ocrCaptureAllLocalOnly = (decoded["ocr_capture_all_local_only"] ?? decoded["ocr_capture_all"]) as? Bool ?? false
         p.ambientNotifEnabled = (decoded["ambient_notif_enabled"] as? Bool) ?? true
         p.notifCaptureAllLocalOnly = (decoded["notif_capture_all_local_only"] ?? decoded["notif_capture_all"]) as? Bool ?? false
+        p.groupRecallEnabled = decoded["group_recall_enabled"] as? Bool ?? false
         p.sidebarPreviewsEnabled = decoded["sidebar_previews_enabled"] as? Bool ?? false
         p.notificationCatchupEnabled = decoded["notification_catchup_enabled"] as? Bool ?? false
         p.captureMomentsEnabled = (decoded["capture_moments_enabled"] as? Bool) ?? true
@@ -444,6 +554,7 @@ struct ChatAmbientPolicy: Equatable {
                       let live = parseValidatedPolicy(from: bytes) else { return failClosed() }
                 policy.workbenchExclusions = live.workbenchExclusions
                 if live.defaultAllowedTier == "redacted" {
+                    policy.groupRecallEnabled = false
                     policy.sidebarPreviewsEnabled = false
                     policy.notificationCatchupEnabled = false
                 }
@@ -463,13 +574,14 @@ struct ChatAmbientPolicy: Equatable {
                   var policy = parseValidatedPolicy(from: data)
             else { return failClosed() }
             // Local supplements require explicit canonical plugin configuration, never legacy-only opt-in.
+            policy.groupRecallEnabled = false
             policy.sidebarPreviewsEnabled = false
             policy.notificationCatchupEnabled = false
             if migrateLegacy {
                 // Preserve old settings verbatim unless the shared file tries
                 // to opt in to a plugin-only source. Subsequent reads must use
                 // the exact same scope as this first load.
-                let localFields = ["sidebar_previews_enabled", "notification_catchup_enabled", "local_archive_dirs"]
+                let localFields = ["group_recall_enabled", "sidebar_previews_enabled", "notification_catchup_enabled", "local_archive_dirs"]
                 guard var legacy = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
                 else { return failClosed() }
                 var migration = data
@@ -634,14 +746,14 @@ final class EngineManager: @unchecked Sendable {
     }
 
     /// Serialize OCR and notification requests. An error must not poison either dedup cache.
-    func ingestBatch(_ events: [[String: Any]], while permitted: () -> Bool) async -> Int? {
+    func ingestBatch(_ events: [[String: Any]], learning: GroupLearning? = nil, while permitted: () -> Bool) async -> Int? {
         await delivery.acquire()
-        let result = await deliver(events, while: permitted)
+        let result = await deliver(events, learning: learning, while: permitted)
         await delivery.release()
         return result
     }
 
-    private func deliver(_ candidates: [[String: Any]], while permitted: () -> Bool) async -> Int? {
+    private func deliver(_ candidates: [[String: Any]], learning: GroupLearning?, while permitted: () -> Bool) async -> Int? {
         guard LocalHub.endpoint(baseURL.absoluteString) != nil,
               !CaptureBoundary.paused(in: dataDir), permitted() else { return nil }
         let fresh = candidates.filter { event in
@@ -659,6 +771,7 @@ final class EngineManager: @unchecked Sendable {
         if !plan.ordinary.isEmpty {
             guard let count = await post(plan.ordinary, while: permitted, plan: plan, controls: controls) else { return nil }
             created = count
+            learning?.record(plan.ordinary, created: count, in: dataDir, health: health, while: permitted)
         }
         if !plan.changes.isEmpty {
             guard !Task.isCancelled, permitted(), controls == ChatControlStamp(in: dataDir) else { return nil }

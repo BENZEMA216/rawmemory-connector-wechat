@@ -35,6 +35,7 @@ _BOOL_CONFIG_KEYS = (
     "ocr_capture_all_local_only",
     "ambient_notif_enabled",
     "notif_capture_all_local_only",
+    "group_recall_enabled",
     "sidebar_previews_enabled",
     "notification_catchup_enabled",
     "enable_clipboard_bridge",
@@ -71,6 +72,7 @@ def default_plugin_config() -> dict:
         "self_names": [],
         "watch_dirs": [],
         "local_archive_dirs": [],
+        "group_recall_enabled": False,
         "sidebar_previews_enabled": False,
         "notification_catchup_enabled": False,
         "ambient_ocr_enabled": True,
@@ -311,7 +313,7 @@ def load_plugin_config(data_dir: Path | str, *, migrate: bool = True) -> dict:
     if l_status == "invalid" or l_raw is None or l_bytes is None:
         return fail_closed_plugin_config()
     # A marker in the shared inbox cannot opt this plugin in to a new input.
-    supplements = {"notification_catchup_enabled", "sidebar_previews_enabled", "local_archive_dirs"}
+    supplements = {"group_recall_enabled", "notification_catchup_enabled", "sidebar_previews_enabled", "local_archive_dirs"}
     if supplements.intersection(l_raw):
         l_raw = {k: v for k, v in l_raw.items() if k not in supplements}
         l_bytes = json.dumps(l_raw, ensure_ascii=False).encode("utf-8")

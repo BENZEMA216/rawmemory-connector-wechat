@@ -12,7 +12,8 @@ struct ChatHistory {
         let name: String
         let title: String
         let day: String
-        var pixelTitle = false
+        var titleEvidence: NativeWeChatOCRSensor.ChatHeader.Evidence = .direct
+        var pixelTitle: Bool { titleEvidence != .direct }
     }
     struct Anchor {
         let index: Int
@@ -29,7 +30,7 @@ struct ChatHistory {
         }
         private var slots: [Slot] = []
         private var clipped = false
-        var hasOneCompleteRow: Bool { slots.count == 1 && anchors.count == 1 && !clipped }
+        var allRowsCompleteAndPlain: Bool { !clipped && slots.count == anchors.count }
         var anchors: [Anchor] = []
         var bodies: Set<String> = []
         init(_ chat: VisibleChat) {
@@ -190,7 +191,7 @@ extension NativeWeChatOCRSensor {
         let bounds = headerBounds(image, paneLeft: paneLeft)
         let top = 1 - Double(bounds.bodyStart) / Double(image.height)
         let provisional = ChatHeader(label: prior.rawTitle, bodyTop: top,
-                                     inferredSeparator: prior.scope.pixelTitle)
+                                     evidence: prior.scope.titleEvidence)
         guard var chat = try readChat(image, paneLeft: paneLeft, inputFloor: inputFloor, window: proof.window,
                                       windowTitle: nativeTitle ?? proof.caption, policy: policy, header: provisional,
                                       pendingEpisode: prior.episode) else { return .noHeader(miss) }
@@ -219,18 +220,29 @@ extension NativeWeChatOCRSensor {
 
     func prepareChat(_ input: VisibleChat, proof: ChatWindowProof, policy: ChatAmbientPolicy,
                      header: ChatHeader) -> SurfaceCaptureOutcome {
-        // A verified backslash or middle dot is usable locally. It still
-        // needs a separate window witness and cannot grant sharing.
-        let verified = !header.inferredSeparator ||
-            (proof.canBridge && (proof.caption != nil || input.tier == "local_only"))
-        guard input.isGroup, verified, input.tier != "redacted",
+        let pictograph = header.evidence == .pictograph
+        func delivery(_ chat: VisibleChat, history: ChatHistory?) -> SurfaceCaptureOutcome {
+            engine.health?.recordLabelIssues(chat)
+            let learning = GroupLearning(chat, history: history, root: engine.dataDir)
+            return .produced(label: chat.name, events: chat.batch.1, commit: CaptureCommit(learning: learning) { [weak self] in
+                self?.chatHistory = history
+                self?.engine.health?.recordConfirmedTitle(pictograph: pictograph)
+            })
+        }
+
+        guard input.isGroup, input.tier != "redacted",
               input.messages.count <= 64, !input.messages.contains(where: \.recalled),
               let stamp = ChatControlStamp(in: engine.dataDir) else {
-            return .produced(label: input.name, events: input.batch.1, commit: { [weak self] in self?.chatHistory = nil })
+            return delivery(input, history: nil)
         }
         let scope = ChatHistory.Scope(window: proof, policy: policy, controls: stamp, sid: input.sid, name: input.name,
             title: ChatAmbientPolicy.displayTitle(header.label), day: utcDayString(),
-            pixelTitle: header.inferredSeparator)
+            titleEvidence: header.evidence)
+        // Inferred titles need a separate witness to carry evidence between
+        // frames. A selection alone can corroborate only local capture.
+        guard !scope.pixelTitle || (proof.canBridge && (proof.caption != nil || input.tier == "local_only")) else {
+            return delivery(input, history: nil)
+        }
         let now = uptime()
         var chat = input
         var next = ChatHistory.Page(chat)
@@ -242,13 +254,10 @@ extension NativeWeChatOCRSensor {
                 // The header changed under a stationary selection during a
                 // gap. A direct read is still valid, but it cannot carry the
                 // prior gap or become proof for another uncertain frame.
-                return .produced(label: input.name, events: input.batch.1,
-                                 commit: { [weak self] in self?.chatHistory = nil })
+                return delivery(input, history: nil)
             }
         }
         let history = ChatHistory(scope: scope, rawTitle: header.label, episode: input.episode, page: next, lastClear: now)
-        return .produced(label: chat.name, events: chat.batch.1, commit: { [weak self] in
-            self?.chatHistory = history
-        })
+        return delivery(chat, history: history)
     }
 }

@@ -121,7 +121,7 @@ enum LocalSupplement {
         return true
     }
 
-    static func catchupApproved(in root: URL) -> Bool {
+    static func canonicalApproved(in root: URL) -> Bool {
         guard !CaptureBoundary.paused(in: root),
               personalMode(root),
               pluginApproved(root) else { return false }
@@ -133,7 +133,11 @@ enum LocalSupplement {
               lstat(canonical.path, &fileInfo) == 0,
               (fileInfo.st_mode & S_IFMT) == S_IFREG, fileInfo.st_nlink == 1,
               fileInfo.st_uid == getuid() else { return false }
-        return ChatAmbientPolicy.load(from: root, migrateLegacy: false).allowCatchup
+        return true
+    }
+
+    static func catchupApproved(in root: URL) -> Bool {
+        canonicalApproved(in: root) && ChatAmbientPolicy.load(from: root, migrateLegacy: false).allowCatchup
     }
 
     static func command(_ job: Job, root: URL) -> (URL, [String])? {
@@ -141,10 +145,19 @@ enum LocalSupplement {
     }
 
     static func command(_ job: Job, root: URL, layout: Layout) -> (URL, [String])? {
+        let options = job == .archive ? ["--apply"] : (job == .sidebar ? ["--capture"] : [])
+        return command(script: job.script, options: options, root: root, layout: layout)
+    }
+
+    static func recallCommand(root: URL, layout: Layout = .installed) -> (URL, [String])? {
+        command(script: "group_recall.py", options: ["--owner-pipe"], root: root, layout: layout)
+    }
+
+    private static func command(script name: String, options: [String], root: URL, layout: Layout) -> (URL, [String])? {
         let hub = layout.hub.standardizedFileURL
         let helper = layout.helper.standardizedFileURL
         let python = layout.python.standardizedFileURL
-        let script = layout.scriptsDir.appendingPathComponent(job.script).standardizedFileURL
+        let script = layout.scriptsDir.appendingPathComponent(name).standardizedFileURL
         var hubInfo = stat()
         guard root.standardizedFileURL.path == hub.path,
               root.resolvingSymlinksInPath().path == hub.path,
@@ -159,7 +172,6 @@ enum LocalSupplement {
                   (info.st_mode & S_IFMT) == (file == python.deletingLastPathComponent() ? S_IFDIR : S_IFREG)
             else { return nil }
         }
-        let options = job == .archive ? ["--apply"] : (job == .sidebar ? ["--capture"] : [])
         return (python, ["-IB", script.path, "--data-dir", hub.path] + options)
     }
 

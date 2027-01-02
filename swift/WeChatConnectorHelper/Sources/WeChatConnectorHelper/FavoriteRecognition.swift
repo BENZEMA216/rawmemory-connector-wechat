@@ -304,7 +304,7 @@ extension NativeWeChatOCRSensor {
                 self.seenSurfaceFingerprints.insert(key)
             }
         }
-        return .produced(label: defaultName, events: events, commit: commit)
+        return .produced(label: defaultName, events: events, commit: CaptureCommit(commit))
     }
 
     // MARK: - Channels Video & Mini Program Snapshot Parser
@@ -407,6 +407,6 @@ extension NativeWeChatOCRSensor {
             }
             self.seenSurfaceFingerprints.insert(fpKey)
         }
-        return .produced(label: defaultName, events: [ev], commit: commit)
+        return .produced(label: defaultName, events: [ev], commit: CaptureCommit(commit))
     }
 }

@@ -343,11 +343,12 @@ final class NativeWeChatNotifSensor {
         let actor = WeChatText.incomingActor(sender ?? (isGroup ? "peer" : title.display))
 
         let sid = resolved.sid
-        let finalName = resolved.name
-        engine.rememberKnownSession(sid: sid, name: resolved.policyName)
 
-        let (tier, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: resolved.policyName,
-                                                 observedTitle: rawTitle)
+        let (requested, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: resolved.policyName,
+                                                      observedTitle: rawTitle)
+        guard let (finalName, tier) = policy.reviewedRoom(resolved.name, id: sid, observed: parts[0],
+                                                          tier: requested) else { return nil }
+        engine.rememberKnownSession(sid: sid, name: resolved.policyName)
         let tsMs = Int64(nowSec * 1000.0)
         // 10-minute bucket ensures un-dismissed banners staying in Notification Center hash to the same source_id
         let tenMinBucket = tsMs / 600_000

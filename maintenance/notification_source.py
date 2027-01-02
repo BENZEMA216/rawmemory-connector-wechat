@@ -164,6 +164,32 @@ def display(s: str) -> str:
     return chat_title(s)[0]
 
 
+def _review_watch_title(title: str) -> bool:
+    # A scope is a literal display spelling plus its ambient ID. Requiring
+    # equality with the OCR cleanup would drop full-width punctuation. Never
+    # add the cleaned string as another grant.
+    if not 0 < len(title) <= 256 or not all(
+        ch.isprintable() or ch in "\u200d\u3000" for ch in title
+    ):
+        return False
+    cleaned, counted = chat_title(title)
+    if not cleaned or counted or re.search(r"\s{2}|^[\s·…]|[\s·…]$|\.{3}$", title):
+        return False
+    # Joiners are useful inside emoji, not as invisible title content or
+    # independent consent. Ignore presentation selectors for this check only.
+    if not any(unicodedata.category(ch)[0] in "LNPS" for ch in cleaned):
+        return False
+    if "\u200d" in title:
+        symbols = title.replace("\ufe0e", "").replace("\ufe0f", "")
+        for i, ch in enumerate(symbols):
+            if ch == "\u200d" and (
+                i == 0 or i + 1 == len(symbols)
+                or any(unicodedata.category(x) not in {"So", "Sk"} for x in (symbols[i - 1], symbols[i + 1]))
+            ):
+                return False
+    return not any(ord(c) in ICONS and c not in "×…" for c in title)
+
+
 def incoming_actor(name: str) -> str:
     marker = unicodedata.normalize("NFKC", name.replace("\u200c", "").replace("\u200d", ""))
     return "peer" if marker.strip().lower() in {"", "self", "peer", "我"} else name
@@ -266,7 +292,8 @@ def strict_json(path: Path):
     return data
 
 
-def policy(root: Path, *, require_catchup: bool = False, require_sidebar: bool = False) -> dict:
+def policy(root: Path, *, require_catchup: bool = False, require_sidebar: bool = False,
+           require_recall: bool = False) -> dict:
     for leaf in ("privacy_pause.json", "privacy_pause_history.json", "inbox/chat/chat_allowlist.json"):
         if os.path.lexists(root / leaf):
             local_file(root / leaf)
@@ -303,7 +330,7 @@ def policy(root: Path, *, require_catchup: bool = False, require_sidebar: bool =
         if not os.path.lexists(path):
             path = root / "inbox/chat/chat_allowlist.json"
     raw = strict_json(path)
-    if require_catchup or require_sidebar:
+    if require_catchup or require_sidebar or require_recall:
         if not validate_plugin_config(raw):
             raise GuardError("config_invalid", "Malformed settings")
         if "notification_catchup_enabled" in raw and type(raw["notification_catchup_enabled"]) is not bool:
@@ -313,7 +340,18 @@ def policy(root: Path, *, require_catchup: bool = False, require_sidebar: bool =
         raw.get("notification_catchup_enabled") is not True or cfg.get("notification_catchup_enabled") is not True
     ):
         raise GuardError("catchup_disabled", "Notification catch-up is disabled")
-    if require_sidebar:
+    if require_recall:
+        # Workbench exposes individual watched titles even on installations
+        # without the legacy "all conversations" control. Require both the
+        # exact display spelling and its deterministic local session ID.
+        watched = frozenset((sid(t), t) for t in raw.get("ambient_watch_titles", []) if _review_watch_title(t))
+        desired = desired_map.get(PLUGIN)
+        if (path != canonical or (desired is not None and desired is not True)
+                or raw.get("group_recall_enabled") is not True or not cfg.get("group_recall_enabled")
+                or not cfg.get("ambient_ocr_enabled")
+                or not (cfg.get("ocr_capture_all_local_only") or watched)):
+            raise GuardError("recall_disabled", "Group recall requires explicit owner consent")
+    elif require_sidebar:
         if (not cfg.get("sidebar_previews_enabled") or raw.get("sidebar_previews_enabled") is not True
                 or not cfg.get("ambient_ocr_enabled") or not cfg.get("ocr_capture_all_local_only")
                 or not os.path.lexists(root / "plugin_configs" / (PLUGIN + ".json"))):
@@ -345,7 +383,7 @@ def policy(root: Path, *, require_catchup: bool = False, require_sidebar: bool =
         raise GuardError("config_invalid", "Invalid legacy settings")
     excluded = set()
     for group in (legacy, legacy_raw, raw):
-        if require_sidebar or require_catchup:
+        if require_sidebar or require_catchup or require_recall:
             if group.get("default_allowed_tier") == "redacted":
                 raise GuardError("chat_unavailable", "Redacted scope")
             for label, tier in group.get("session_tiers", {}).items():
@@ -367,6 +405,21 @@ def policy(root: Path, *, require_catchup: bool = False, require_sidebar: bool =
         "legacy_names": legacy_raw.get("session_display_names", {}),
         "scope": digest([raw, legacy, legacy_raw, overrides_map.get(PLUGIN)]),
     }
+    if require_recall:
+        channels = {"screen"}
+        broad = cfg["ocr_capture_all_local_only"]
+        result["watch_only"] = None if broad else watched
+        result["notify_only"] = None if cfg["notif_capture_all_local_only"] else watched
+        if cfg["ambient_notif_enabled"] and (cfg["notif_capture_all_local_only"] or watched):
+            channels.add("notification")
+            if cfg["notification_catchup_enabled"] and cfg["notif_capture_all_local_only"]:
+                channels.add("catchup")
+        if cfg["sidebar_previews_enabled"] and broad:
+            channels.add("sidebar")
+        if cfg["local_archive_dirs"]:
+            channels.add("archive")
+        result["channels"] = frozenset(channels)
+        result["self_names"] = frozenset(source_name.strip().casefold() for source_name in cfg["self_names"])
     if require_catchup:
         result["notification_catchup_enabled"] = True
         result["config_source"] = "canonical"

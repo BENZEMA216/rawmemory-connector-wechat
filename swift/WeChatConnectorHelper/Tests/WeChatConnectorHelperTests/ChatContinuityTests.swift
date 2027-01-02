@@ -617,4 +617,64 @@ final class ChatContinuityTests: XCTestCase {
                        (next[0]["provenance"] as? Event)?["source_id"] as? String)
         XCTAssertEqual((next[0]["privacy"] as? Event)?["tier"] as? String, "local_only")
     }
+
+    func testShortReplyDoesNotBreakTrackingOfAdjacentLongMessage() throws {
+        // Adding a one-word reply to an otherwise trackable frame used to
+        // create a fresh named copy when the first speaker became visible.
+        for (index, dark) in [(0, true), (1, false)] {
+            reader.interrupt()
+            let rows = index == 0 ? [lines[0], "Yep"] : ["Yep", lines[0]]
+            let first = try commit(routed(renderChatFixture(rows, header: room, hide: index, dark: dark)))
+            let next = try commit(routed(renderChatFixture(rows, header: room, offset: -32, dark: dark)))
+            XCTAssertEqual(first.map(text), rows)
+            XCTAssertEqual(next.map(text), rows)
+            let original = try XCTUnwrap(first.first { text($0) == lines[0] })
+            let revealed = try XCTUnwrap(next.first { text($0) == lines[0] })
+            XCTAssertEqual(original["actor"] as? String, "peer")
+            XCTAssertEqual(revealed["actor"] as? String, "Quartz")
+            XCTAssertEqual((revealed["context"] as? Event)?["sender_evidence"] as? String, "later_label")
+            XCTAssertEqual((revealed["provenance"] as? Event)?["source_id"] as? String,
+                           (original["provenance"] as? Event)?["source_id"] as? String)
+            XCTAssertEqual((revealed["privacy"] as? Event)?["locked"] as? Bool, true)
+            let back = try commit(routed(renderChatFixture(rows, header: room, hide: index, dark: dark)))
+            XCTAssertEqual(back.first { text($0) == lines[0] }?["actor"] as? String, "Quartz")
+        }
+    }
+
+    func testShortReplyNeverEstablishesTitleOrLendsItsSender() throws {
+        let rows = [lines[0], "Yep"]
+        func start() throws {
+            reader.interrupt()
+            _ = try commit(routed(renderChatFixture(rows, header: room)))
+        }
+        try start()
+        guard case .noHeader = try routed(renderChatFixture(rows, header: nil)) else {
+            return XCTFail("A short reply must not establish a missing title")
+        }
+        for second in [
+            try renderChatFixture(rows, header: room, hide: 1),
+            try renderChatFixture([lines[0], "Bye"], header: room, hide: 0),
+            try renderChatFixture(rows, header: room, hide: 0, alternate: 0),
+            try renderChatFixture(rows, header: room, hide: 0, labels: [1: "Cedar"]),
+            try renderChatFixture(rows, header: room, offset: 150, hide: 0),
+            try renderChatFixture(rows, header: room, selected: "Another", hide: 0)
+        ] {
+            try start()
+            let events = try commit(routed(second))
+            XCTAssertTrue(events.contains { ($0["context"] as? Event)?["sender_evidence"] as? String == "unknown" })
+            XCTAssertFalse(events.contains { ($0["context"] as? Event)?["sender_evidence"] as? String == "continuous_bubble" })
+        }
+    }
+
+    func testLoginCodeInNicknamePositionCannotBecomeAnAuthor() throws {
+        let label = "OTP 482961"
+        policy.allowSessions = [room]
+        let clear = try commit(routed(renderChatFixture([lines[0]], header: room, labels: [0: label])))
+        XCTAssertEqual(clear.map(text), [lines[0]])
+        let row = try XCTUnwrap(clear.first)
+        XCTAssertEqual(row["actor"] as? String, "peer")
+        XCTAssertFalse(String(describing: row).contains("482961"))
+        XCTAssertEqual((row["privacy"] as? Event)?["tier"] as? String, "local_only")
+        XCTAssertEqual((row["privacy"] as? Event)?["locked"] as? Bool, true)
+    }
 }

@@ -13,15 +13,15 @@ extension NativeWeChatOCRSensor {
                   windowTitle: String?, policy: ChatAmbientPolicy, header: ChatHeader?,
                   pendingEpisode: String? = nil) throws -> VisibleChat? {
         guard policy.ambientOcrEnabled, !isPaused(),
-              let header = try header ?? readChatHeader(image, paneLeft: paneLeft),
+              let header = try header ?? diagnoseChatHeader(image, paneLeft: paneLeft, policy: policy,
+                                                           nativeTitle: windowTitle).header,
               header.bodyTop > inputFloor else { return nil }
         let rawTitle = header.label
         guard !Self.chromeExact.contains(rawTitle),
               ChatAmbientPolicy.isPlausibleChatTitle(rawTitle) else { return nil }
-        let title = WeChatText.singleLine(WeChatText.sanitize(rawTitle, as: .ocrTitle))
-        let cleanWindowTitle = windowTitle.map { WeChatText.sanitize($0, as: .title) }
-        guard cleanWindowTitle.map({ ChatAmbientPolicy.canonicalSessionKey(for: $0) ==
-                  ChatAmbientPolicy.canonicalSessionKey(for: title) }) ?? true,
+        let title = WeChatText.sanitize(rawTitle, as: .ocrTitle).replacingOccurrences(of: "\n", with: " ")
+        let cleanWindowTitle = windowTitle.map { WeChatText.sanitize($0, as: .ocrTitle) }
+        guard cleanWindowTitle.map({ policy.headersAgree($0, title) }) ?? true,
               let resolved = policy.resolveSession(for: title, knownSessions: engine.snapshotKnownSessions()),
               policy.isTitleAllowedForOCR(title, sid: resolved.sid)
         else { return nil }
@@ -34,7 +34,7 @@ extension NativeWeChatOCRSensor {
         return visibleChat(observations: obs, paneLeft: paneLeft, overrideTitle: rawTitle, policy: policy,
                            window: window, inputFloor: inputFloor, headerBottom: header.bodyTop,
                            rgba: rgba, groupHint: groupHint,
-                           unconfirmedSeparator: header.inferredSeparator && cleanWindowTitle == nil,
+                           localTitleOnly: header.requiresLocalCapture(hasCaption: cleanWindowTitle != nil),
                            pendingEpisode: pendingEpisode)
     }
 
@@ -67,7 +67,9 @@ extension NativeWeChatOCRSensor {
         return result
     }
 
-    private static let groupRoleBadges: Set<String> = ["群主", "管理员"]
+    static let groupRoleBadges: Set<String> = ["群主", "管理员"]
+    static let chatTimeDividerPattern = #"^(?:昨天|今天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\d{1,2}月\d{1,2}日)?\s*(?:上午|下午|晚上|凌晨|中午)?\s*\d{1,2}:\d{2}$"#
+    static let senderLabelPunctuation = CharacterSet(charactersIn: "。？！?!，,")
 
     private static func looksLikeQuotedLine(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -104,7 +106,7 @@ extension NativeWeChatOCRSensor {
         return false
     }
 
-    private static func isPlausibleGroupSenderLabel(
+    static func isPlausibleGroupSenderLabel(
         _ txt: String,
         relLeft: Double,
         relWidth: Double,
@@ -119,7 +121,10 @@ extension NativeWeChatOCRSensor {
             return false
         }
         guard !trimmed.lowercased().contains("http"), !trimmed.hasPrefix("@所有人") else { return false }
-        if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") { return false }
+        if (trimmed.hasPrefix("[") && trimmed.hasSuffix("]"))
+            || (trimmed.hasPrefix("［") && trimmed.hasSuffix("］"))
+            || (trimmed.hasPrefix("【") && trimmed.hasSuffix("】"))
+        { return false }
         if looksLikeQuotedLine(trimmed) || isGroupSystemNotice(trimmed) { return false }
         if !onCanvas && trimmed.rangeOfCharacter(from: puncChars) != nil { return false }
         let hasReadableToken = trimmed.unicodeScalars.contains {
@@ -132,7 +137,7 @@ extension NativeWeChatOCRSensor {
 
     /// Strip leading/trailing distinct-space group role badges ("群主" / "管理员") stably and
     /// return `nil` when the resulting identity is empty or a reserved sentinel ("self" / "peer").
-    private static func normalizeGroupSenderLabel(_ raw: String) -> String? {
+    static func normalizeGroupSenderLabel(_ raw: String) -> String? {
         var clean = WeChatText.singleLine(raw)
         var changed = true
         while changed {
@@ -156,8 +161,46 @@ extension NativeWeChatOCRSensor {
                 }
             }
         }
-        guard !groupRoleBadges.contains(clean), WeChatText.incomingActor(clean) != "peer" else { return nil }
+        // A reread of a faint label must not put a login code into the
+        // event title or actor. Keep the ordinary bubble as an unnamed peer.
+        guard !groupRoleBadges.contains(clean), WeChatText.incomingActor(clean) != "peer",
+              !WeChatText.containsAccessCode(clean) else { return nil }
         return clean
+    }
+
+    /// True when a pass-1 observation in the sender-label slot carries a sensitive, role-only,
+    /// reserved sentinel, or pill-bordered role+reserved hint. Unresolved rows under such hints
+    /// must never enable `learningAvatar`, `.avatar`, or extra-gap `weakBox`.
+    private static func isUnsafePassOneLabelHint(_ raw: String) -> Bool {
+        if containsSensitiveText(raw) { return true }
+        if isIsolatedRoleBadgeText(raw) { return true }
+        if normalizeGroupSenderLabel(raw) == nil { return true }
+        let borders = CharacterSet(charactersIn: "[]［］【】()（）「」『』|丨·• ")
+        var stripped = WeChatText.singleLine(WeChatText.sanitize(raw, as: .ocr))
+            .trimmingCharacters(in: borders)
+        var changed = true
+        while changed {
+            changed = false
+            for badge in ["群主", "管理员"] {
+                if stripped.hasPrefix(badge) {
+                    let after = String(stripped.dropFirst(badge.count))
+                    let trimmedAfter = after.trimmingCharacters(in: borders)
+                    if trimmedAfter != after || trimmedAfter.isEmpty || WeChatText.incomingActor(trimmedAfter) == "peer" {
+                        stripped = trimmedAfter
+                        changed = true
+                    }
+                }
+                if stripped.hasSuffix(badge) {
+                    let before = String(stripped.dropLast(badge.count))
+                    let trimmedBefore = before.trimmingCharacters(in: borders)
+                    if trimmedBefore != before || trimmedBefore.isEmpty || WeChatText.incomingActor(trimmedBefore) == "peer" {
+                        stripped = trimmedBefore
+                        changed = true
+                    }
+                }
+            }
+        }
+        return stripped.isEmpty || groupRoleBadges.contains(stripped) || WeChatText.incomingActor(stripped) == "peer"
     }
 
     func buildEvents(
@@ -170,18 +213,18 @@ extension NativeWeChatOCRSensor {
         headerBottom: Double = 0.875,
         rgba: RGBABuffer? = nil,
         groupHint: Bool = false,
-        unconfirmedSeparator: Bool = false
+        localTitleOnly: Bool = false
     ) -> (String, [[String: Any]])? {
         visibleChat(observations: observations, paneLeft: paneLeft, overrideTitle: overrideTitle,
                     policy: policy, window: window, inputFloor: inputFloor, headerBottom: headerBottom,
-                    rgba: rgba, groupHint: groupHint, unconfirmedSeparator: unconfirmedSeparator,
+                    rgba: rgba, groupHint: groupHint, localTitleOnly: localTitleOnly,
                     pendingEpisode: nil)?.batch
     }
 
     private func visibleChat(
         observations: [ObsItem], paneLeft: Double, overrideTitle: String?, policy: ChatAmbientPolicy,
         window: UInt32, inputFloor: Double, headerBottom: Double, rgba: RGBABuffer?,
-        groupHint: Bool, unconfirmedSeparator: Bool, pendingEpisode: String?
+        groupHint: Bool, localTitleOnly: Bool, pendingEpisode: String?
     ) -> VisibleChat? {
         let paneWidth = max(0.2, 1.0 - paneLeft)
         var headerObs: [ObsItem] = []
@@ -203,8 +246,8 @@ extension NativeWeChatOCRSensor {
                 guard let visibleHeader = Self.leftHeaderGroup(
                     from: headerObs, paneLeft: paneLeft, paneWidth: paneWidth, maxStartRelX: 0.24
                 ),
-                ChatAmbientPolicy.canonicalSessionKey(for: WeChatText.sanitize(visibleHeader, as: .ocrTitle)) ==
-                    ChatAmbientPolicy.canonicalSessionKey(for: WeChatText.sanitize(overrideTitle, as: .ocrTitle))
+                policy.headersAgree(WeChatText.sanitize(visibleHeader, as: .ocrTitle),
+                                    WeChatText.sanitize(overrideTitle, as: .ocrTitle))
                 else { return nil }
             }
             selected = overrideTitle
@@ -219,15 +262,13 @@ extension NativeWeChatOCRSensor {
         let rawTitle = WeChatText.sanitize(selected, as: .ocrTitle)
         guard let resolved = policy.resolveSession(for: rawTitle, knownSessions: engine.snapshotKnownSessions()),
               policy.isTitleAllowedForOCR(rawTitle, sid: resolved.sid) else { return nil }
-        let normName = resolved.name
         let sid = resolved.sid
-        if pendingEpisode == nil { engine.rememberKnownSession(sid: sid, name: resolved.policyName) }
         let groupFromTitle = groupHint || ChatAmbientPolicy.chatTitle(rawTitle).hasCount
         let (requested, proj) = policy.resolvePrivacy(sessionID: sid, sessionName: resolved.policyName,
                                                       observedTitle: rawTitle)
-        // A generic caption cannot disambiguate visually similar dots.
         // Preserve any existing redaction. Do not infer a grant from pixels.
-        let tier = unconfirmedSeparator && requested == "shareable" ? "local_only" : requested
+        let localTitle = localTitleOnly || (policy.groupRecallEnabled && selected.contains("×"))
+        let captureTier = localTitle && requested == "shareable" ? "local_only" : requested
 
         var chatObs: [ObsItem] = []
         chatObs.reserveCapacity(rawBodyObs.count)
@@ -242,12 +283,13 @@ extension NativeWeChatOCRSensor {
             }
             if let cleaned = raw.cleaned() {
                 chatObs.append(cleaned)
-            } else if groupFromTitle, let rgba, !raw.isGreen, raw.confidence >= 0.30 {
-                // Vision often quantizes small faint 1-3 char gray group labels to 0.30 confidence.
-                // Retain only when pixel-verified on canvas and never allow emission as message text.
+            } else if let rgba, !raw.isGreen, raw.confidence >= 0.30 {
+                // Vision often quantizes small faint 1-3 char gray group labels or numeric
+                // nickname fragments to 0.30 confidence. Retain only when pixel-verified on
+                // canvas and never allow emission as message text or group-detection proof.
                 let sanitized = WeChatText.sanitize(raw.text, as: .ocr)
                 let hasNameChar = sanitized.unicodeScalars.contains {
-                    CharacterSet.letters.contains($0) || ($0.value >= 0x4E00 && $0.value <= 0x9FFF)
+                    CharacterSet.alphanumerics.contains($0) || ($0.value >= 0x4E00 && $0.value <= 0x9FFF)
                 }
                 guard !sanitized.isEmpty, hasNameChar, OCRQuality.accepts(sanitized) else { continue }
                 let box = CGRect(x: raw.x, y: raw.y, width: raw.w, height: raw.h)
@@ -267,8 +309,10 @@ extension NativeWeChatOCRSensor {
             }
             // A tile can look like a large one-letter nickname on a light canvas.
             // Verify the actual tile before letting OCR fragments join the label.
-            let possibleCaptions = obsSurfaces.lazy.filter { $0 == .canvas }.prefix(2).count
-            if (groupFromTitle || possibleCaptions == 2) && tier != "redacted" {
+            let possibleCaptions = chatObs.indices.lazy
+                .filter { obsSurfaces[$0] == .canvas && !chatObs[$0].labelOnly }
+                .prefix(2).count
+            if (groupFromTitle || possibleCaptions == 2) && captureTier != "redacted" {
                 for i in chatObs.indices.lazy.filter({ obsSurfaces[$0].isPeerBubble }).prefix(24) {
                     let ob = chatObs[i]
                     let box = CGRect(x: ob.x, y: ob.y, width: ob.w, height: ob.h)
@@ -370,7 +414,29 @@ extension NativeWeChatOCRSensor {
                     && (Self.groupRoleBadges.contains(ob.text) || Self.groupRoleBadges.contains(anchor.text))
                     && (ob.x >= anchor.x + anchor.w - 0.01 || anchor.x >= ob.x + ob.w - 0.01)
                     && max(ob.x - (anchor.x + anchor.w), anchor.x - (ob.x + ob.w)) <= 0.08
-                let rowTol = isAdjacentRoleBadge ? min(0.015, max(baseTol, max(anchor.h, ob.h) * 1.15)) : baseTol
+                // Side-by-side fragments of one visual line (e.g. CJK nickname + smaller digits)
+                // never overlap heavily in X, whereas vertically stacked lines overlap in X.
+                let isSideBySideFragment: Bool = {
+                    guard ob.isGreen == anchor.isGreen else { return false }
+                    let overlapsAnyX = lastRow.contains { existing in
+                        let xOv = min(existing.x + existing.w, ob.x + ob.w) - max(existing.x, ob.x)
+                        return xOv > min(existing.w, ob.w) * 0.25
+                    }
+                    guard !overlapsAnyX else { return false }
+                    return lastRow.contains { existing in
+                        let gapX = max(ob.x - (existing.x + existing.w), existing.x - (ob.x + ob.w))
+                        let ovY = min(existing.y + existing.h, ob.y + ob.h) - max(existing.y, ob.y)
+                        return gapX <= 0.08 && ovY >= min(existing.h, ob.h) * 0.30
+                    }
+                }()
+                let rowTol: Double
+                if isAdjacentRoleBadge {
+                    rowTol = min(0.015, max(baseTol, max(anchor.h, ob.h) * 1.15))
+                } else if isSideBySideFragment {
+                    rowTol = min(0.014, max(baseTol, max(anchor.h, ob.h) * 0.72))
+                } else {
+                    rowTol = baseTol
+                }
                 if abs(rowMidY - obMidY) <= rowTol {
                     lastRow.append(ob)
                     rows[rows.count - 1] = lastRow
@@ -380,22 +446,34 @@ extension NativeWeChatOCRSensor {
             rows.append([ob])
         }
 
-        var lines: [ObsItem] = []
+        struct MergedLine {
+            var item: ObsItem
+            var fontHeight: Double
+        }
+        var lines: [MergedLine] = []
         for row in rows {
             let ordered = row.sorted { $0.x < $1.x }
-            var rowLines: [ObsItem] = []
+            var rowLines: [MergedLine] = []
             for ob in ordered {
-                if var prev = rowLines.last,
-                   ob.x >= prev.x + prev.w - min(prev.h, ob.h) * 0.6,
-                   (ob.x - (prev.x + prev.w)) <= 0.08,
-                   prev.isGreen == ob.isGreen
-                {
+                if var prevLine = rowLines.last {
+                    var prev = prevLine.item
+                    let canMergeGeometry = ob.x >= prev.x + prev.w - min(prev.h, ob.h) * 0.6
+                        && (ob.x - (prev.x + prev.w)) <= 0.08
+                        && prev.isGreen == ob.isGreen
+                    // Never let a weak labelOnly canvas fragment merge into a real non-canvas bubble line.
+                    let incompatibleLabelOnly: Bool = {
+                        guard prev.labelOnly != ob.labelOnly, let rgba else { return false }
+                        let nonWeak = prev.labelOnly ? ob : prev
+                        if Self.groupRoleBadges.contains(nonWeak.text) { return false }
+                        let box = CGRect(x: nonWeak.x, y: nonWeak.y, width: nonWeak.w, height: nonWeak.h)
+                        return Self.classifyLineSurface(box: box, isGreen: nonWeak.isGreen, rgba: rgba) != .canvas
+                    }()
                     let separatedGreen = prev.isGreen && (rgba?.hasHorizontalCanvasGap(
                         leftBox: CGRect(x: prev.x, y: prev.y, width: prev.w, height: prev.h),
                         rightBox: CGRect(x: ob.x, y: ob.y, width: ob.w, height: ob.h),
                         isGreen: true
                     ) ?? false)
-                    if !separatedGreen {
+                    if canMergeGeometry && !incompatibleLabelOnly && !separatedGreen {
                         prev.text = "\(prev.text) \(ob.text)".trimmingCharacters(in: .whitespaces)
                         prev.w = max(prev.w, (ob.x + ob.w) - prev.x)
                         let newMinY = min(prev.y, ob.y)
@@ -404,17 +482,19 @@ extension NativeWeChatOCRSensor {
                         prev.h = newMaxY - newMinY
                         prev.confidence = min(prev.confidence, ob.confidence)
                         prev.labelOnly = prev.labelOnly || ob.labelOnly
-                        rowLines[rowLines.count - 1] = prev
+                        prevLine.item = prev
+                        prevLine.fontHeight = max(prevLine.fontHeight, ob.h)
+                        rowLines[rowLines.count - 1] = prevLine
                         continue
                     }
                 }
-                rowLines.append(ob)
+                rowLines.append(MergedLine(item: ob, fontHeight: ob.h))
             }
             lines.append(contentsOf: rowLines)
         }
 
-        let timeRe = #"^(?:昨天|今天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\d{1,2}月\d{1,2}日)?\s*(?:上午|下午|晚上|凌晨|中午)?\s*\d{1,2}:\d{2}$"#
-        let puncChars = CharacterSet(charactersIn: "。？！?!，,")
+        let timeRe = Self.chatTimeDividerPattern
+        let puncChars = Self.senderLabelPunctuation
 
         enum EntryKind {
             case timeDivider
@@ -424,6 +504,7 @@ extension NativeWeChatOCRSensor {
         }
         struct LineEntry {
             let item: ObsItem
+            let fontHeight: Double
             let box: CGRect
             let relLeft: Double
             let relRight: Double
@@ -433,7 +514,8 @@ extension NativeWeChatOCRSensor {
 
         var entries: [LineEntry] = []
         entries.reserveCapacity(lines.count)
-        for ln in lines {
+        for merged in lines {
+            let ln = merged.item
             let txt = ln.text
             guard OCRQuality.accepts(txt) else { continue }
             let marker = WeChatText.uiMarker(txt)
@@ -453,7 +535,7 @@ extension NativeWeChatOCRSensor {
             if canBeSystem, relCenter >= 0.30 && relCenter <= 0.72 && relWidth <= 0.40,
                txt.range(of: timeRe, options: .regularExpression) != nil
             {
-                entries.append(LineEntry(item: ln, box: box, relLeft: relLeft, relRight: relRight,
+                entries.append(LineEntry(item: ln, fontHeight: merged.fontHeight, box: box, relLeft: relLeft, relRight: relRight,
                                          relWidth: relWidth, kind: .timeDivider))
                 continue
             }
@@ -461,7 +543,7 @@ extension NativeWeChatOCRSensor {
                let recall = WeChatRichContext.parseRecallNotice(txt)
             {
                 let recallSide = recall.actor == "self" ? "self" : "peer"
-                entries.append(LineEntry(item: ln, box: box, relLeft: relLeft, relRight: relRight,
+                entries.append(LineEntry(item: ln, fontHeight: merged.fontHeight, box: box, relLeft: relLeft, relRight: relRight,
                                          relWidth: relWidth, kind: .recall(actor: recall.actor, side: recallSide)))
                 continue
             }
@@ -469,7 +551,7 @@ extension NativeWeChatOCRSensor {
                 && (rgba == nil ? relLeft >= 0.15 : surface == .canvas)
                 && Self.isGroupSystemNotice(txt)
             {
-                entries.append(LineEntry(item: ln, box: box, relLeft: relLeft, relRight: relRight,
+                entries.append(LineEntry(item: ln, fontHeight: merged.fontHeight, box: box, relLeft: relLeft, relRight: relRight,
                                          relWidth: relWidth, kind: .systemNotice))
                 continue
             }
@@ -479,7 +561,7 @@ extension NativeWeChatOCRSensor {
                 && relLeft >= minRightAlignedLeft
                 && relLeft > (1.0 - relRight) + 0.08
             let side = (isSelfGreen || rightAligned) ? "self" : "peer"
-            entries.append(LineEntry(item: ln, box: box, relLeft: relLeft, relRight: relRight,
+            entries.append(LineEntry(item: ln, fontHeight: merged.fontHeight, box: box, relLeft: relLeft, relRight: relRight,
                                      relWidth: relWidth, kind: .content(side: side, isGreen: isSelfGreen, surface: surface, labelOnly: ln.labelOnly)))
         }
 
@@ -496,13 +578,57 @@ extension NativeWeChatOCRSensor {
             guard let rgba, index + 1 < entries.count else { return nil }
             let label = entries[index], next = entries[index + 1]
             guard case .content("peer", _, .peerBubble(let fill), false) = next.kind else { return nil }
+            guard !Self.isLabelClippedAtBodyEdge(box: label.box, rgba: rgba) else { return nil }
             let gap = label.box.minY - next.box.maxY
-            let gapLimit = min(0.085, max(0.015, max(label.item.h, next.item.h) * 3.2))
+            let gapLimit = min(0.085, max(0.015, max(label.fontHeight, next.fontHeight) * 3.2))
             guard gap >= -0.004, gap <= gapLimit, abs(label.relLeft - next.relLeft) <= 0.12,
                   !Self.hasInterveningNonCanvasObject(
                     labelBox: label.box, bubbleBox: next.box, bubbleFillLuma: fill, rgba: rgba
                   ) else { return nil }
             return next
+        }
+
+        func isClippedLabelAboveBubble(at index: Int) -> Bool {
+            guard let rgba, index + 1 < entries.count else { return false }
+            let label = entries[index], next = entries[index + 1]
+            guard case .content("peer", _, .peerBubble(let fill), false) = next.kind,
+                  Self.isLabelClippedAtBodyEdge(box: label.box, rgba: rgba) else { return false }
+            let gap = label.box.minY - next.box.maxY
+            let gapLimit = min(0.085, max(0.015, max(label.fontHeight, next.fontHeight) * 3.2))
+            return gap >= -0.004 && gap <= gapLimit && abs(label.relLeft - next.relLeft) <= 0.12
+                && !Self.hasInterveningNonCanvasObject(
+                    labelBox: label.box, bubbleBox: next.box, bubbleFillLuma: fill, rgba: rgba
+                )
+        }
+
+        // Vision may split one caption into a colored chip and a canvas
+        // nickname. Treat both observations as one only when the pixel
+        // regions, their geometry and the following bubble all agree.
+        func separateBadge(at index: Int) -> Bool {
+            guard let rgba, index + 2 < entries.count else { return false }
+            let a = entries[index], b = entries[index + 1]
+            guard case .content("peer", false, let left, _) = a.kind,
+                  case .content("peer", false, let right, _) = b.kind,
+                  a.relLeft <= 0.36, b.relLeft <= 0.36,
+                  abs(a.box.midY - b.box.midY) <= min(a.box.height, b.box.height) * 0.45
+            else { return false }
+            let badge: CGRect, name: CGRect
+            switch (left, right) {
+            case (.unknown, .canvas): (badge, name) = (a.box, b.box)
+            case (.canvas, .unknown): (badge, name) = (b.box, a.box)
+            default: return false
+            }
+            guard let next = followingBubble(at: index + 1),
+                  case .content(_, _, .peerBubble(let fill), _) = next.kind,
+                  let marker = Self.localPixelBounds(for: badge, in: rgba),
+                  let word = Self.localPixelBounds(for: name, in: rgba),
+                  let edges = Self.tracePeerBubbleEdges(box: next.box, fillLuma: fill, paneLeft: paneLeft, rgba: rgba),
+                  let split = Self.detectPassOneBadgePill(for: badge.union(name), bubbleLeftPx: edges.leftX,
+                                                         bubbleTopPx: edges.topY, in: rgba),
+                  let nick = split.nicknameRect else { return false }
+            let center = CGPoint(x: (marker.left + marker.right) / 2, y: (marker.top + marker.bottom) / 2)
+            return split.pillRects.contains { $0.contains(center) } &&
+                nick.contains(CGPoint(x: (word.left + word.right) / 2, y: (word.top + word.bottom) / 2))
         }
 
         func standaloneBadge(at index: Int, surface: LineSurface) -> Bool {
@@ -553,11 +679,35 @@ extension NativeWeChatOCRSensor {
             return false
         }
         let isGroup = groupFromTitle || hasVisibleGroup()
+        guard let (normName, tier) = policy.reviewedRoom(resolved.name, id: sid, observed: selected,
+                                                         tier: captureTier) else { return nil }
+        if pendingEpisode == nil { engine.rememberKnownSession(sid: sid, name: resolved.policyName) }
+        let learnInRoom = isGroup && policy.allowsGroupRecall(id: sid, title: normName, observed: selected)
 
-        enum PendingSender: Equatable {
+        enum PendingSender {
             case none
-            case anonymousPeer
+            case blocked(LabelIssue)
+            case clippedLayout
+            case weakFailed
+            case badgeOrWeakMiss(
+                upperObstacle: (box: CGRect, surface: LineSurface)?,
+                knownRoleBadge: Bool,
+                roleBadgeOnlyObserved: Bool,
+                unsafeHint: Bool
+            )
             case named(String)
+
+            var isNone: Bool {
+                if case .none = self { return true }
+                return false
+            }
+            /// Preserves existing `.avatar` / `mayTrack` behavior for continuous_bubble paths.
+            var blocksContinuousAvatar: Bool {
+                switch self {
+                case .blocked, .weakFailed, .badgeOrWeakMiss: return true
+                case .none, .clippedLayout, .named: return false
+                }
+            }
         }
 
         struct Bubble {
@@ -566,6 +716,8 @@ extension NativeWeChatOCRSensor {
             var lines: [String]
             let firstBox: CGRect
             let mayTrack: Bool
+            let learningLabelSafe: Bool
+            let labelIssue: LabelIssue?
             var yBottom: Double
             var lastBox: CGRect
             var firstRelLeft: Double
@@ -581,29 +733,49 @@ extension NativeWeChatOCRSensor {
         var bubbles: [Bubble] = []
         var pendingSender: PendingSender = .none
         var sawTimeDivider = false
-        var senderCheckBudget = 6
+        var senderCheckBudget = 16
+        var spellingChecks = ChatLineSpelling()
+        var lastObstacle: (box: CGRect, surface: LineSurface)? = nil
 
+        var pairedCaptionEnd: Int?
         for i in 0..<entries.count {
+            if i == pairedCaptionEnd { continue }
             let entry = entries[i]
             let ln = entry.item
+            if isGroup, hasDistinctPeerBubbles, separateBadge(at: i) {
+                pairedCaptionEnd = i + 1
+                let invalid = [ln.text, entries[i + 1].item.text].contains {
+                    Self.containsSensitiveText($0) ||
+                        (Self.isUnsafePassOneLabelHint($0) && !Self.isIsolatedRoleBadgeText($0))
+                }
+                pendingSender = invalid ? .blocked(.blocked) :
+                    .badgeOrWeakMiss(upperObstacle: lastObstacle, knownRoleBadge: true,
+                                     roleBadgeOnlyObserved: false, unsafeHint: true)
+                continue
+            }
             switch entry.kind {
             case .timeDivider:
                 sawTimeDivider = true
                 pendingSender = .none
+                lastObstacle = (entry.box, .canvas)
                 continue
 
             case .systemNotice:
                 pendingSender = .none
+                lastObstacle = (entry.box, .canvas)
                 continue
 
             case .recall(let actor, let recallSide):
                 pendingSender = .none
+                lastObstacle = (entry.box, .canvas)
                 bubbles.append(Bubble(
                     side: recallSide,
                     senderLabel: actor == "self" ? nil : actor,
                     lines: [ln.text],
                     firstBox: entry.box,
                     mayTrack: false,
+                    learningLabelSafe: false,
+                    labelIssue: nil,
                     yBottom: ln.y,
                     lastBox: entry.box,
                     firstRelLeft: entry.relLeft,
@@ -628,34 +800,160 @@ extension NativeWeChatOCRSensor {
                     )
                     if hasDistinctPeerBubbles {
                         if standaloneBadge(at: i, surface: surface) {
-                            pendingSender = .anonymousPeer
+                            pendingSender = .badgeOrWeakMiss(
+                                upperObstacle: lastObstacle,
+                                knownRoleBadge: false,
+                                roleBadgeOnlyObserved: true,
+                                unsafeHint: true
+                            )
                             continue
                         }
-                        if surface == .canvas && plausibleLabel {
-                            if followingBubble(at: i) != nil {
-                                if let rgba, let label = checkSenderLabel(ln, in: rgba, budget: &senderCheckBudget),
-                                   let cleanedName = Self.normalizeGroupSenderLabel(label) {
-                                    pendingSender = .named(cleanedName)
+                        if surface == .unknown, let rgba, entry.relLeft <= 0.36, entry.relWidth <= 0.80,
+                           let nextBubble = followingBubble(at: i),
+                           case .content(_, _, .peerBubble(let fill), _) = nextBubble.kind {
+                            let bEdges = Self.tracePeerBubbleEdges(
+                                box: nextBubble.box, fillLuma: fill, paneLeft: paneLeft, rgba: rgba
+                            )
+                            if let split = Self.detectPassOneBadgePill(
+                                for: entry.box, bubbleLeftPx: bEdges?.leftX, bubbleTopPx: bEdges?.topY, in: rgba
+                            ), split.nicknameRect != nil {
+                                if Self.containsSensitiveText(ln.text) {
+                                    pendingSender = .blocked(.blocked)
+                                    continue
+                                }
+                                let roleOnly = Self.isIsolatedRoleBadgeText(ln.text)
+                                let plausibleOnCanvas = Self.isPlausibleGroupSenderLabel(
+                                    ln.text, relLeft: entry.relLeft, relWidth: entry.relWidth,
+                                    onCanvas: true, puncChars: puncChars
+                                )
+                                let unsafeHint = roleOnly || !plausibleOnCanvas || Self.isUnsafePassOneLabelHint(ln.text)
+                                if ln.confidence >= 0.50 && unsafeHint && !roleOnly
+                                    && !Self.hasUnclaimedLabelSuffix(entry.box, in: rgba) {
+                                    pendingSender = .blocked(.blocked)
+                                    continue
+                                }
+                                pendingSender = .badgeOrWeakMiss(
+                                    upperObstacle: lastObstacle,
+                                    knownRoleBadge: false,
+                                    roleBadgeOnlyObserved: roleOnly,
+                                    unsafeHint: unsafeHint || Self.textMentionsRoleBadge(ln.text)
+                                )
+                                continue
+                            }
+                        }
+                        if surface == .canvas {
+                            if let nextBubble = followingBubble(at: i) {
+                                if Self.containsSensitiveText(ln.text) {
+                                    pendingSender = .blocked(.blocked)
+                                    continue
+                                }
+                                let roleOnly = Self.isIsolatedRoleBadgeText(ln.text)
+                                let unsafeHint = !plausibleLabel || roleOnly || Self.isUnsafePassOneLabelHint(ln.text)
+                                if !plausibleLabel {
+                                    if ln.confidence < 0.50 || roleOnly {
+                                        pendingSender = .badgeOrWeakMiss(
+                                            upperObstacle: lastObstacle,
+                                            knownRoleBadge: false,
+                                            roleBadgeOnlyObserved: roleOnly,
+                                            unsafeHint: true
+                                        )
+                                    } else {
+                                        pendingSender = .blocked(.blocked)
+                                    }
+                                    continue
+                                }
+                                if let rgba, Self.hasUnclaimedLabelSuffix(entry.box, in: rgba) {
+                                    pendingSender = .badgeOrWeakMiss(
+                                        upperObstacle: lastObstacle,
+                                        knownRoleBadge: false,
+                                        roleBadgeOnlyObserved: roleOnly,
+                                        unsafeHint: unsafeHint || Self.textMentionsRoleBadge(ln.text)
+                                    )
+                                    continue
+                                }
+                                if ln.confidence < 0.50 {
+                                    pendingSender = .badgeOrWeakMiss(
+                                        upperObstacle: lastObstacle,
+                                        knownRoleBadge: false,
+                                        roleBadgeOnlyObserved: roleOnly,
+                                        unsafeHint: unsafeHint || Self.textMentionsRoleBadge(ln.text)
+                                    )
+                                    continue
+                                }
+                                if let rgba {
+                                    let bubbleEdges: PeerBubbleEdges? = {
+                                        guard case .content(_, _, .peerBubble(let fill), _) = nextBubble.kind else { return nil }
+                                        return Self.tracePeerBubbleEdges(
+                                            box: nextBubble.box, fillLuma: fill, paneLeft: paneLeft, rgba: rgba
+                                        )
+                                    }()
+                                    let bubbleTopLimit = bubbleEdges.map { CGFloat($0.topY) }
+                                    if let split = Self.detectPassOneBadgePill(
+                                        for: entry.box, bubbleLeftPx: bubbleEdges?.leftX, bubbleTopPx: bubbleEdges?.topY, in: rgba
+                                    ) {
+                                        // A role word can be part of a nickname. Re-read the actual
+                                        // pill and the separate nickname span before trusting either.
+                                        if unsafeHint && !roleOnly {
+                                            pendingSender = .blocked(.blocked)
+                                        } else {
+                                            pendingSender = .badgeOrWeakMiss(
+                                                upperObstacle: lastObstacle,
+                                                knownRoleBadge: split.nicknameRect != nil,
+                                                roleBadgeOnlyObserved: roleOnly,
+                                                unsafeHint: true
+                                            )
+                                        }
+                                        continue
+                                    }
+
+                                    guard !unsafeHint, Self.normalizeGroupSenderLabel(ln.text) != nil else {
+                                        // Explicit reserved sentinel ("self"/"我"/"peer") or role-only: stay anonymous & blocked.
+                                        pendingSender = .blocked(.blocked)
+                                        continue
+                                    }
+                                    if let label = checkSenderLabel(
+                                        ln, in: rgba, budget: &senderCheckBudget, maxBottomY: bubbleTopLimit
+                                    ) {
+                                        let spelling = confirmNicknameSpacing(
+                                            label, at: entry.box, in: rgba, spellingChecks: &spellingChecks
+                                        )
+                                        if let cleanedName = Self.normalizeGroupSenderLabel(spelling),
+                                           !Self.containsSensitiveText(cleanedName) {
+                                            pendingSender = .named(cleanedName)
+                                        } else {
+                                            pendingSender = .blocked(.blocked)
+                                        }
+                                    } else {
+                                        pendingSender = .weakFailed
+                                    }
                                 } else {
-                                    pendingSender = .anonymousPeer
+                                    pendingSender = .blocked(.blocked)
                                 }
                                 continue
                             }
-                            // Orphaned on-canvas sender label (e.g. above a photo/sticker): drop cleanly.
-                            pendingSender = .none
-                            continue
+                            if isClippedLabelAboveBubble(at: i) {
+                                pendingSender = Self.containsSensitiveText(ln.text) ? .blocked(.blocked) : .clippedLayout
+                                lastObstacle = (entry.box, .canvas)
+                                continue
+                            }
+                            if plausibleLabel {
+                                // Orphaned on-canvas sender label (e.g. above a photo/sticker): drop cleanly.
+                                pendingSender = .none
+                                lastObstacle = (entry.box, .canvas)
+                                continue
+                            }
                         }
-                    } else if pendingSender == .none && !labelOnly && plausibleLabel && i + 1 < entries.count,
+                    } else if pendingSender.isNone && !labelOnly && plausibleLabel && i + 1 < entries.count,
                               case .content(let nextSide, _, _, let nextLabelOnly) = entries[i + 1].kind,
                               nextSide == "peer", !nextLabelOnly
                     {
                         let next = entries[i + 1]
                         let gapBelow = ln.y - (next.item.y + next.item.h)
-                        let maxLabelGap = min(0.06, max(0.022, max(ln.h, next.item.h) * 2.8))
+                        let maxLabelGap = min(0.06, max(0.022, max(entry.fontHeight, next.fontHeight) * 2.8))
                         if gapBelow >= -0.004 && gapBelow <= maxLabelGap
                             && abs(entry.relLeft - next.relLeft) <= 0.08
                         {
-                            let smallerFont = ln.h < next.item.h * 0.92
+                            let smallerFont = entry.fontHeight < next.fontHeight * 0.92
                             let gapAbove = bubbles.last.map { $0.yBottom - yTop } ?? Double.infinity
                             let nextNextGap: Double? = {
                                 guard i + 2 < entries.count,
@@ -665,18 +963,20 @@ extension NativeWeChatOCRSensor {
                             }()
                             let separatedFromPrev = bubbles.isEmpty
                                 || bubbles.last!.side != "peer"
-                                || gapAbove > max(0.022, ln.h * 1.7)
-                                || (gapAbove > gapBelow * 1.25 && ln.h < next.item.h * 0.95)
-                                || (ln.h < next.item.h * 0.85 && gapAbove >= max(0.005, ln.h * 0.65) && gapAbove > gapBelow)
+                                || gapAbove > max(0.022, entry.fontHeight * 1.7)
+                                || (gapAbove > gapBelow * 1.25 && entry.fontHeight < next.fontHeight * 0.95)
+                                || (entry.fontHeight < next.fontHeight * 0.85 && gapAbove >= max(0.005, entry.fontHeight * 0.65) && gapAbove > gapBelow)
                             let looksLikeUnlabelledPeerSequence = !smallerFont && (
                                 (bubbles.last?.side == "peer" && bubbles.last?.senderLabel == nil && gapAbove <= gapBelow * 1.2)
-                                || (gapBelow > ln.h * 1.4 && (nextNextGap.map { abs($0 - gapBelow) <= max(0.012, gapBelow * 0.35) } ?? true))
+                                || (gapBelow > entry.fontHeight * 1.4 && (nextNextGap.map { abs($0 - gapBelow) <= max(0.012, gapBelow * 0.35) } ?? true))
                             )
                             if separatedFromPrev && !looksLikeUnlabelledPeerSequence {
-                                if let cleanedName = Self.normalizeGroupSenderLabel(ln.text) {
+                                if Self.containsSensitiveText(ln.text) {
+                                    pendingSender = .blocked(.blocked)
+                                } else if let cleanedName = Self.normalizeGroupSenderLabel(ln.text) {
                                     pendingSender = .named(cleanedName)
                                 } else {
-                                    pendingSender = .anonymousPeer
+                                    pendingSender = .blocked(.blocked)
                                 }
                                 continue
                             }
@@ -685,13 +985,16 @@ extension NativeWeChatOCRSensor {
                 }
 
                 // Never emit a sub-0.50 short label-only candidate as message text.
-                if labelOnly { continue }
+                if labelOnly {
+                    lastObstacle = (entry.box, surface)
+                    continue
+                }
 
-                let maxGap = max(0.026, ln.h * 1.65)
-                let minOverlap = -min(0.006, ln.h * 0.35)
+                let maxGap = max(0.026, entry.fontHeight * 1.65)
+                let minOverlap = -min(0.006, entry.fontHeight * 0.35)
                 var effectiveSide = rawSide
                 // Preserve a short left-aligned trailing line inside a non-green multi-line self bubble when rgba is absent.
-                if effectiveSide == "peer", pendingSender == .none,
+                if effectiveSide == "peer", pendingSender.isNone,
                    let prev = bubbles.last, !prev.recalled, prev.side == "self",
                    prev.isGreen == isSelfGreen, prev.firstRelLeft >= 0.22,
                    abs(entry.relLeft - prev.firstRelLeft) <= 0.035,
@@ -703,7 +1006,7 @@ extension NativeWeChatOCRSensor {
 
                 // Keep a WeChat separate muted quote pill attached to the reply bubble directly above it
                 // so it neither creates a spurious unknown-sender event nor merges forward into the next bubble.
-                if var prev = bubbles.last, !prev.recalled, pendingSender == .none {
+                if var prev = bubbles.last, !prev.recalled, pendingSender.isNone {
                     let quoteGap = prev.yBottom - yTop
                     let maxQuoteGap = max(0.032, max(prev.lastBox.height, ln.h) * 2.5)
                     let isLightQuotePill: Bool = {
@@ -751,6 +1054,7 @@ extension NativeWeChatOCRSensor {
                         prev.maxRelWidth = max(prev.maxRelWidth, entry.relWidth)
                         prev.quoteSurface = surface
                         bubbles[bubbles.count - 1] = prev
+                        lastObstacle = (entry.box, surface)
                         continue
                     }
                 }
@@ -765,7 +1069,7 @@ extension NativeWeChatOCRSensor {
                 }()
 
                 if var prev = bubbles.last, !prev.recalled, prev.side == effectiveSide, prev.isGreen == isSelfGreen,
-                   pendingSender == .none, compatibleSurfaces,
+                   pendingSender.isNone, compatibleSurfaces,
                    (prev.yBottom - yTop) >= minOverlap, (prev.yBottom - yTop) <= maxGap,
                    !(rgba.map { Self.hasVerticalCanvasSeparator(prevBox: prev.lastBox, nextBox: entry.box, isGreen: isSelfGreen, prevSurface: prev.surface, rgba: $0) } ?? false)
                 {
@@ -775,21 +1079,137 @@ extension NativeWeChatOCRSensor {
                     prev.lastRelRight = max(prev.lastRelRight, entry.relRight)
                     prev.maxRelWidth = max(prev.maxRelWidth, entry.relWidth)
                     bubbles[bubbles.count - 1] = prev
+                    lastObstacle = (entry.box, surface)
                 } else {
-                    let senderLbl: String?
-                    if effectiveSide == "peer", case .named(let name) = pendingSender {
-                        senderLbl = name
+                    var senderLbl: String? = nil
+                    var hadAnonymousBlock = pendingSender.blocksContinuousAvatar
+                    var learningLabelSafe = true
+                    var bubbleLabelIssue: LabelIssue? = nil
+
+                    if effectiveSide == "peer" {
+                        switch pendingSender {
+                        case .named(let name):
+                            senderLbl = name
+                            learningLabelSafe = true
+                            bubbleLabelIssue = nil
+                        case .blocked(let reason):
+                            learningLabelSafe = false
+                            bubbleLabelIssue = reason
+                        case .clippedLayout:
+                            learningLabelSafe = false
+                            bubbleLabelIssue = .layout
+                        case .weakFailed:
+                            learningLabelSafe = true
+                            bubbleLabelIssue = .weak
+                        case .none, .badgeOrWeakMiss:
+                            if isGroup {
+                                if tier == "redacted" {
+                                    learningLabelSafe = false
+                                    bubbleLabelIssue = .blocked
+                                } else if hasDistinctPeerBubbles, case .peerBubble(let fill) = surface, let rgba {
+                                    let obstacleForBand: (box: CGRect, surface: LineSurface)?
+                                    let knownRole: Bool
+                                    let roleOnlyObserved: Bool
+                                    let unsafeHint: Bool
+                                    if case .badgeOrWeakMiss(let priorObstacle, let kRole, let rOnly, let uHint) = pendingSender {
+                                        obstacleForBand = priorObstacle
+                                        knownRole = kRole
+                                        roleOnlyObserved = rOnly
+                                        unsafeHint = uHint
+                                    } else {
+                                        obstacleForBand = lastObstacle
+                                        knownRole = false
+                                        roleOnlyObserved = false
+                                        unsafeHint = false
+                                    }
+                                    let restrictUnresolved = roleOnlyObserved || unsafeHint
+                                    let avatarRightPx: Int? = avatars.first(where: {
+                                        $0.line == entry.box || (
+                                            $0.bounds.maxY >= entry.box.minY - 0.02
+                                                && $0.bounds.minY <= entry.box.maxY + 0.06
+                                        )
+                                    }).map { sample in
+                                        Int(ceil((Double(sample.bounds.maxX) - Double(rgba.area.minX)) / Double(rgba.area.width) * Double(rgba.width)))
+                                    }
+                                    // Only an observed, aligned, plausible, safe faint canvas label can
+                                    // justify looking across a larger vertical gap. The text
+                                    // itself is never accepted here as the sender's name.
+                                    let weakBox: CGRect? = {
+                                        guard i > 0, case .badgeOrWeakMiss = pendingSender,
+                                              !knownRole, !restrictUnresolved else { return nil }
+                                        let prior = entries[i - 1]
+                                        guard case .content("peer", false, .canvas, _) = prior.kind,
+                                              prior.item.confidence < 0.50,
+                                              Self.isPlausibleGroupSenderLabel(
+                                                prior.item.text, relLeft: prior.relLeft, relWidth: prior.relWidth,
+                                                onCanvas: true, puncChars: puncChars
+                                              ),
+                                              !Self.isUnsafePassOneLabelHint(prior.item.text),
+                                              !Self.textMentionsRoleBadge(prior.item.text)
+                                        else { return nil }
+                                        return prior.box
+                                    }()
+                                    let outcome = diagnoseSenderLabelAboveBubble(
+                                        bubbleBox: entry.box,
+                                        bubbleFillLuma: fill,
+                                        paneLeft: paneLeft,
+                                        paneWidth: paneWidth,
+                                        upperObstacleBox: obstacleForBand?.box,
+                                        upperObstacleSurface: obstacleForBand?.surface,
+                                        avatarRightPx: avatarRightPx,
+                                        knownRoleBadge: knownRole,
+                                        roleBadgeOnlyObserved: roleOnlyObserved,
+                                        weakBox: weakBox,
+                                        in: rgba,
+                                        budget: &senderCheckBudget,
+                                        spellingChecks: &spellingChecks
+                                    )
+                                    switch outcome {
+                                    case .recovered(let name):
+                                        senderLbl = name
+                                        hadAnonymousBlock = false
+                                        learningLabelSafe = true
+                                        bubbleLabelIssue = nil
+                                    case .missing:
+                                        learningLabelSafe = !restrictUnresolved
+                                        bubbleLabelIssue = restrictUnresolved ? .blocked : .missing
+                                    case .weak:
+                                        learningLabelSafe = !restrictUnresolved
+                                        bubbleLabelIssue = restrictUnresolved ? .blocked : .weak
+                                    case .budget:
+                                        learningLabelSafe = !restrictUnresolved
+                                        bubbleLabelIssue = restrictUnresolved ? .blocked : .budget
+                                    case .blocked:
+                                        hadAnonymousBlock = true
+                                        learningLabelSafe = false
+                                        bubbleLabelIssue = .blocked
+                                    case .layout:
+                                        learningLabelSafe = false
+                                        bubbleLabelIssue = .layout
+                                    }
+                                } else if rgba != nil {
+                                    learningLabelSafe = false
+                                    bubbleLabelIssue = .layout
+                                } else {
+                                    learningLabelSafe = false
+                                    bubbleLabelIssue = .missing
+                                }
+                            }
+                        }
                     } else {
-                        senderLbl = nil
+                        learningLabelSafe = false
                     }
-                    let mayTrack = pendingSender != .anonymousPeer && (surface.isPeerBubble || isSelfGreen)
+                    let mayTrack = !hadAnonymousBlock && (surface.isPeerBubble || isSelfGreen)
                     pendingSender = .none
+                    lastObstacle = (entry.box, surface)
                     bubbles.append(Bubble(
                         side: effectiveSide,
                         senderLabel: senderLbl,
                         lines: [ln.text],
                         firstBox: entry.box,
                         mayTrack: mayTrack,
+                        learningLabelSafe: learningLabelSafe,
+                        labelIssue: bubbleLabelIssue,
                         yBottom: ln.y,
                         lastBox: entry.box,
                         firstRelLeft: entry.relLeft,
@@ -828,8 +1248,21 @@ extension NativeWeChatOCRSensor {
         var prevSourceID: String? = nil
         // Bound the second pass by actual bubbles instead of Vision lines.
         var avatarBudget = 24
+        var replyForms: [String: Set<String>] = [:]
+        if isGroup, rgba != nil, (2...128).contains(bubbles.count) {
+            for b in bubbles where b.side == "peer" && !b.hasQuotePill && !b.recalled && b.lines.count == 1 {
+                guard case .peerBubble = b.surface, let key = ChatLineSpelling.replyKey(b.lines[0]) else { continue }
+                replyForms[key, default: []].insert(b.lines[0])
+            }
+        }
+
         for (idx, b) in bubbles.enumerated() {
-            let body = b.lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            var body = b.lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !replyForms.isEmpty, let rgba, b.side == "peer", b.lines.count == 1, !b.hasQuotePill, !b.recalled,
+               case .peerBubble(let fill) = b.surface, let key = ChatLineSpelling.replyKey(body),
+               let forms = replyForms[key], forms.count == 2 {
+                body = spellingChecks.confirmReply(body, forms: forms, at: b.firstBox, in: rgba, fill: fill)
+            }
             guard !Self.noiseExact.contains(body), OCRQuality.accepts(body),
                   !WeChatText.containsAccessCode(body) else { continue }
             let actor = b.side == "self" ? "self"
@@ -929,8 +1362,34 @@ extension NativeWeChatOCRSensor {
             let bounds = b.firstBox.union(b.lastBox)
             let atEdge = headerBottom - bounds.maxY < 0.55 * b.firstBox.height ||
                 bounds.minY - inputFloor < 0.55 * b.lastBox.height
-            messages.append(VisibleChat.Row(event: ev, firstBox: b.firstBox, plain: plain, avatar: avatar,
-                                            fullBox: bounds, touchesBoundary: atEdge))
+            var learningAvatar: PeerAvatar?
+            let bodySafeForLearning = !b.recalled && !body.contains("://") && !Self.containsSensitiveText(body)
+            if learnInRoom, tier != "redacted", plain, !atEdge,
+               b.side == "peer", !b.isGreen,
+               b.learningLabelSafe, bodySafeForLearning, let rgba {
+                if let avatar {
+                    learningAvatar = avatar
+                } else {
+                    learningAvatar = avatars.first { $0.line == b.firstBox }?.value
+                    if learningAvatar == nil && avatarBudget > 0 {
+                        avatarBudget -= 1
+                        learningAvatar = Self.peerAvatar(in: rgba, paneLeft: paneLeft, firstLine: b.firstBox)
+                    }
+                }
+            }
+            let rowLabelIssue: String? = (isGroup && b.side == "peer" && actor == "peer" && !b.recalled)
+                ? (b.labelIssue ?? .missing).rawValue
+                : nil
+            messages.append(VisibleChat.Row(
+                event: ev,
+                firstBox: b.firstBox,
+                plain: plain,
+                avatar: avatar,
+                fullBox: bounds,
+                touchesBoundary: atEdge,
+                learningAvatar: learningAvatar,
+                labelIssue: rowLabelIssue
+            ))
             prevSourceID = sourceID
         }
         return messages.isEmpty ? nil : VisibleChat(name: normName, sid: sid, episode: episodeID,

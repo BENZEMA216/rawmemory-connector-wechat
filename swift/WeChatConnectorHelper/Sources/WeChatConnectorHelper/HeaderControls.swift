@@ -9,8 +9,9 @@ extension NativeWeChatOCRSensor {
         let contrast: Int
 
         init?(_ pixels: RGBABuffer, columns: Range<Int>, background: Int?) {
-            var samples = [(x: Int, y: Int, strength: Int)]()
-            var peak = 0, top = pixels.height, bottom = 0
+            var raw = [(x: Int, y: Int, strength: Int)]()
+            var peak = 0
+            let minRead = background == nil ? 12 : 6
             for x in columns {
                 for y in 0..<pixels.height {
                     let i = (y * pixels.width + x) * 4
@@ -18,29 +19,39 @@ extension NativeWeChatOCRSensor {
                     if let background {
                         let r = Int(pixels.bytes[i]), g = Int(pixels.bytes[i + 1]), b = Int(pixels.bytes[i + 2])
                         guard max(r, g, b) - min(r, g, b) < 16 else { return nil }
-                        strength = abs(g - background)
+                        strength = abs((r + g + b) / 3 - background)
                     } else {
                         strength = Int(pixels.bytes[i + 3])
                     }
-                    guard strength >= 12 else { continue }
-                    samples.append((x, y, strength))
+                    guard strength >= minRead else { continue }
+                    raw.append((x, y, strength))
                     peak = max(peak, strength)
-                    top = min(top, y)
-                    bottom = max(bottom, y)
                 }
             }
-            guard peak >= 42, let first = samples.first, let last = samples.last else { return nil }
+            guard peak >= (background == nil ? 42 : 22) else { return nil }
+            let floorStrength = background == nil ? 12 : min(12, max(6, peak / 4))
+            var samples = [(x: Int, y: Int, strength: Int)]()
+            samples.reserveCapacity(raw.count)
+            var top = pixels.height, bottom = 0, totalStrength = 0
+            for item in raw where item.strength >= floorStrength {
+                samples.append(item)
+                totalStrength += item.strength
+                top = min(top, item.y)
+                bottom = max(bottom, item.y)
+            }
+            guard totalStrength > 0, let first = samples.first, let last = samples.last else { return nil }
             let w = last.x - first.x + 1, h = bottom - top + 1
             guard w >= 12, h >= 10 else { return nil }
             contrast = peak
             aspect = Float(w) / Float(h)
             var grid = [Float](repeating: 0, count: 16 * 16)
+            let denom = Float(totalStrength)
             for (x, y, strength) in samples {
                 let u = (Float(x - first.x) + 0.5) * 15 / Float(w)
                 let v = (Float(y - top) + 0.5) * 15 / Float(h)
                 let index = Int(v) * 16 + Int(u)
                 let dx = u - floor(u), dy = v - floor(v)
-                let value = Float(strength) / Float(w * h * peak)
+                let value = Float(strength) / denom
                 grid[index] += value * (1 - dx) * (1 - dy)
                 grid[index + 1] += value * dx * (1 - dy)
                 grid[index + 16] += value * (1 - dx) * dy
@@ -65,16 +76,21 @@ extension NativeWeChatOCRSensor {
             let maxCell = cells.max() ?? 0
             return (1...14).allSatisfy { i in
                 let index = i * 17
-                return max(cells[index - 1], cells[index], cells[index + 1]) >= 0.30 * maxCell
+                return max(cells[index - 1], cells[index], cells[index + 1]) >= 0.25 * maxCell
             }
         }
 
         static func templates(_ names: [String]) -> [Self] {
-            names.flatMap { name in [24, 32].compactMap { control(name, size: CGFloat($0)) } }
+            let weights: [NSFont.Weight] = [.light, .regular, .medium, .semibold]
+            return names.flatMap { name in
+                weights.flatMap { weight in
+                    [24, 32].compactMap { control(name, size: CGFloat($0), weight: weight) }
+                }
+            }
         }
 
-        private static func control(_ name: String, size: CGFloat) -> Self? {
-            let config = NSImage.SymbolConfiguration(pointSize: size, weight: .regular)
+        private static func control(_ name: String, size: CGFloat, weight: NSFont.Weight) -> Self? {
+            let config = NSImage.SymbolConfiguration(pointSize: size, weight: weight)
             guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config),
                   let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
                   let pixels = RGBABuffer(cgImage: cg) else { return nil }
@@ -112,8 +128,16 @@ extension NativeWeChatOCRSensor {
         // unrecognized run, even if Vision failed to give it a text box.
         for _ in 0..<4 {
             guard let last = ink[..<limit].lastIndex(of: true) else { break }
-            let end = ink[last...].firstIndex(of: false) ?? pane.width
-            let start = (ink[..<last].lastIndex(of: false) ?? -1) + 1
+            // Bridge 1-2px internal blank gaps inside split icons (e.g. `video.fill`)
+            // while still enforcing >= 7px separation from the preceding title run.
+            var end = ink[last...].firstIndex(of: false) ?? pane.width
+            while let next = ink[end...].firstIndex(of: true), next - end <= 2 {
+                end = ink[next...].firstIndex(of: false) ?? pane.width
+            }
+            var start = (ink[..<last].lastIndex(of: false) ?? -1) + 1
+            while let prev = ink[..<start].lastIndex(of: true), start - prev - 1 <= 2 {
+                start = (ink[..<prev].lastIndex(of: false) ?? -1) + 1
+            }
             guard (13...54).contains(end - start),
                   let before = ink[..<start].lastIndex(of: true), start - before >= 7,
                   let mark = HeaderMark(pixels, columns: start..<end, background: bg)

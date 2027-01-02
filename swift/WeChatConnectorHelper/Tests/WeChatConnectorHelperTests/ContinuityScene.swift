@@ -4,7 +4,8 @@ import AppKit
 func renderChatFixture(_ rows: [String], header: String?, selected: String = "Studio",
                        offset: Int = 0, hide: Int? = nil, dark: Bool = false,
                        recall: Bool = false, labels: [Int: String] = [:],
-                       alternate: Int? = nil, layout: (width: Int, height: Int, pane: Int, font: Int)? = nil) throws -> CGImage {
+                       alternate: Int? = nil, memberCount: Int = 24,
+                       layout: (width: Int, height: Int, pane: Int, font: Int)? = nil) throws -> CGImage {
     let (w, h, left, point) = layout ?? (2000, 1600, 560, 36)
     let wide = layout != nil
     guard let cg = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
@@ -30,7 +31,7 @@ func renderChatFixture(_ rows: [String], header: String?, selected: String = "St
     label(selected, 264, 360, 30, .white)
     fill(left, wide ? 134 : 128, w - left, 2, .gray)
     fill(left, h - 320, w - left, 2, .gray)
-    if let header { label(header + " (24)", left + 40, 40, 36, fg) }
+    if let header { label(header + " (\(memberCount))", left + 40, 40, 36, fg) }
     for (i, text) in rows.enumerated() {
         let y = (wide ? 250 + i * 230 : 220 + i * 216) + offset
         let tile = wide ? [NSColor.blue, .purple, .orange][i % 3] : alternate == i ? .purple : .blue

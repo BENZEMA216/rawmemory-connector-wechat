@@ -400,6 +400,16 @@ let dataDirPath = parseArg(
     "--data-dir",
     default: ProcessInfo.processInfo.environment["RAW_MEMORY_DATA_DIR"] ?? defaultData
 )
+if CommandLine.arguments.contains("--open-group-recall") {
+    let root = URL(fileURLWithPath: dataDirPath)
+    let opened = MainActor.assumeIsolated { GroupRecallWindow.open(root: root) }
+    print(opened ? #"{"ok":true,"status":"ok"}"# : #"{"ok":false,"status":"unavailable"}"#)
+    exit(opened ? 0 : 1)
+}
+if CommandLine.arguments.contains("--group-recall-window") {
+    MainActor.assumeIsolated { GroupRecallWindow.run(root: URL(fileURLWithPath: dataDirPath)) }
+    exit(0)
+}
 if CommandLine.arguments.contains("--local-archive") {
     let root = URL(fileURLWithPath: dataDirPath)
     let result = LocalSupplement.perform(.archive, root: root) {

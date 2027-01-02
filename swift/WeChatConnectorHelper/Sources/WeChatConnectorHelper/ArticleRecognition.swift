@@ -442,6 +442,6 @@ extension NativeWeChatOCRSensor {
                 self.activeArticleByWindow[window] = capturedActive
             }
         }
-        return .produced(label: "公众号 · \(title.prefix(18))", events: [ev], commit: commit)
+        return .produced(label: "公众号 · \(title.prefix(18))", events: [ev], commit: CaptureCommit(commit))
     }
 }

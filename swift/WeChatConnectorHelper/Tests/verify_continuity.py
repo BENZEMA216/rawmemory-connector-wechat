@@ -25,7 +25,7 @@ def verify(root: Path, binary: Path) -> None:
 
     def scene(action: str) -> None:
         data = root / action
-        expected = {"single": 1, "mixedRetry": 4}.get(action, 3)
+        expected = {"single": 1, "mixedRetry": 4, "shortNeighbor": 2}.get(action, 3)
         store = HubStore(data)
         app = create_workbench_app(data, enable_plugin_scheduler=False, allow_collector_probes=False)
         client = TestClient(app)
@@ -88,7 +88,7 @@ def verify(root: Path, binary: Path) -> None:
                     assert len(store.list_raw(agent=False, sources=["wechat"])) == 3
                 else:
                     invoke(action)
-                if action in ("name", "retry", "priorBanner", "priorBubble", "busyInitial", "mixedRetry", "single"):
+                if action in ("name", "retry", "priorBanner", "priorBubble", "busyInitial", "mixedRetry", "single", "shortNeighbor"):
                     assert len(replies) == (3 if action == "mixedRetry" else 2)
                     assert replies[-1]["created"] == 0 and replies[-1]["updated"] == 1
                     assert replies[0]["event_ids"][0] == replies[-1]["event_ids"][0] == update_check()
@@ -99,21 +99,50 @@ def verify(root: Path, binary: Path) -> None:
                         assert len(deliveries) == 3 and deliveries[0] == deliveries[1]
                     assert deliveries[0][0]["provenance"]["source_id"] == deliveries[-1][0]["provenance"]["source_id"]
                     assert not any("avatar" in k for batch in deliveries for e in batch for k in e["context"])
-                    if action != "single":
+                    if action not in ("single", "shortNeighbor"):
                         invoke("revisit")
                     rid = update_check()
                     store.rebuild_from_l0()
                     assert update_check() == rid
                     store.delete_raw(rid)
-                    if action != "single":
+                    if action not in ("single", "shortNeighbor"):
                         invoke("revisit")
                     assert len(store.list_raw(agent=False, sources=["wechat"])) == expected - 1
                 if action == "existing":
                     assert len(deliveries) == 1 and replies[0]["existing"] == 3
                     assert any(r["actor"] == "peer" for r in store.list_raw(agent=False, sources=["wechat"]))
-                if action == "separator":
+                if action == "similarNames":
+                    assert len(replies) == 1 and replies[0]["created"] == 4
+                    assert len(set(replies[0]["event_ids"])) == 4
+                    wanted = ["冬青—周末 5月8号", "冬青一周末 5月8号", "新 8", "新8"]
+                    assert [ev["actor"] for ev in deliveries[0]] == wanted
+                    names_by_id = dict(zip(replies[0]["event_ids"], wanted, strict=True))
+                    for replay in [False, True]:
+                        if replay:
+                            store.rebuild_from_l0()
+                        saved = store.list_raw(agent=False, sources=["wechat"])
+                        assert len(saved) == 4 and {row["id"]: row["actor"] for row in saved} == names_by_id
+                        assert {row["body_text"] for row in saved} == {"Ready to check"}
+                        assert all(row["privacy"]["tier"] == "local_only" for row in saved)
+                        assert not store.list_raw(agent=True, sources=["wechat"])
+                if action in ("smallGroup", "presentation"):
+                    title = "家" if action == "smallGroup" else "🌻\ufe0f手工小组"
+                    assert len(replies) == 1 and replies[0]["created"] == 1
+                    for replay in [False, True]:
+                        if replay:
+                            store.rebuild_from_l0()
+                        row, = store.list_raw(agent=False, sources=["wechat"])
+                        assert row["context"]["is_group"] and row["context"]["session_name"] == title
+                        if action == "presentation":
+                            assert row["privacy"]["locked"]
+                            assert row["context"]["session_id"] == deliveries[0][0]["context"]["session_id"]
+                        assert row["actor"] == "Quartz" and row["privacy"]["tier"] == "local_only"
+                        assert not store.list_raw(agent=True, sources=["wechat"])
+                if action in ("separator", "pictograph"):
                     assert len(replies) == 3 and replies[-1]["updated"] == 1
                     assert [len(batch) for batch in deliveries] == [2, 1, 1]
+                    if action == "pictograph":
+                        assert all(ev["context"]["session_name"] == "🌻手工小组" for batch in deliveries for ev in batch)
                     assert all(ev["privacy"]["tier"] == "local_only" and ev["privacy"]["locked"]
                                for batch in deliveries for ev in batch)
                     assert all(ev["context"]["session_id"] == deliveries[0][0]["context"]["session_id"]
@@ -138,7 +167,8 @@ def verify(root: Path, binary: Path) -> None:
         print(f"{action} OK", flush=True)
 
     for action in ("withdraw", "pause", "name", "retry", "existing", "title", "switch",
-                   "priorBanner", "priorBubble", "busyInitial", "mixedRetry", "single", "separator"):
+                   "priorBanner", "priorBubble", "busyInitial", "mixedRetry", "single", "shortNeighbor", "separator", "pictograph",
+                   "smallGroup", "similarNames", "presentation"):
         scene(action)
 
 
